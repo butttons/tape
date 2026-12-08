@@ -1,0 +1,181 @@
+# Builds release binaries when a GitHub release is published, not on every push.
+#
+# `release: published` means the binaries follow an actual release; pushing a tag
+# alone does nothing. If you would rather a tag be enough, replace the `on:` block
+# with:
+#
+#   on:
+#     push:
+#       tags: ["v*"]
+#
+# Artifacts: tape_<os>_<arch>.tar.gz for darwin and linux on amd64 and arm64, plus
+# SHA256SUMS. Each tarball holds the single `tape` executable at the archive root.
+# Windows is not built.
+#
+# Three of the four targets are built on a runner of the same architecture:
+# linux/amd64 on ubuntu-22.04, linux/arm64 on ubuntu-24.04-arm, darwin/arm64 on
+# macos-15. darwin/amd64 is the one cross build, done on macos-15 with the
+# universal macOS SDK that Xcode ships there, so no deprecated Intel runner and
+# no cross linker are needed; its tarball is checked with `file` instead of run.
+# The C dependencies (bundled SQLite via rusqlite, zstd-sys, ring) are compiled
+# by the system cc for each target.
+
+name: release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.event.release.tag_name }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check the tag matches the Cargo.toml version
+        run: |
+          set -eu
+          want="${TAG#v}"
+          declared="$(awk '
+            /^\[/ { section = $0 }
+            section == "[package]" && /^version *=/ {
+              gsub(/^version *= *"|".*$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)"
+          echo "tag: $want, Cargo.toml: $declared"
+          if [ "$want" != "$declared" ]; then
+            echo "tag/Cargo.toml mismatch: bump version in Cargo.toml to $want" >&2
+            exit 1
+          fi
+
+      - name: Test before shipping anything
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+  build:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: darwin
+            arch: arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            deployment_target: "11.0"
+            runnable: true
+          - os: darwin
+            arch: amd64
+            runner: macos-15
+            target: x86_64-apple-darwin
+            deployment_target: "11.0"
+            runnable: false
+          - os: linux
+            arch: amd64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            deployment_target: ""
+            runnable: true
+          - os: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            deployment_target: ""
+            runnable: true
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment_target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package
+        run: |
+          set -eu
+          mkdir -p dist
+          tar -czf "dist/tape_${{ matrix.os }}_${{ matrix.arch }}.tar.gz" \
+            -C "target/${{ matrix.target }}/release" tape
+          tar -tzf "dist/tape_${{ matrix.os }}_${{ matrix.arch }}.tar.gz"
+
+      - name: Check the binary reports the tag
+        if: matrix.runnable
+        run: |
+          set -eu
+          expected="${TAG#v}"
+          mkdir -p probe
+          tar -xzf "dist/tape_${{ matrix.os }}_${{ matrix.arch }}.tar.gz" -C probe
+          out="$(./probe/tape --version)"
+          echo "$out"
+          case "$out" in
+            *"$expected"*) ;;
+            *) echo "version mismatch: want $expected, got $out" >&2; exit 1 ;;
+          esac
+
+      - name: Check the cross built binary is x86_64
+        if: ${{ !matrix.runnable }}
+        run: |
+          set -eu
+          mkdir -p probe
+          tar -xzf "dist/tape_${{ matrix.os }}_${{ matrix.arch }}.tar.gz" -C probe
+          out="$(file probe/tape)"
+          echo "$out"
+          case "$out" in
+            *x86_64*) ;;
+            *) echo "expected an x86_64 binary, got: $out" >&2; exit 1 ;;
+          esac
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tape_${{ matrix.os }}_${{ matrix.arch }}
+          path: dist/tape_${{ matrix.os }}_${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          set -eu
+          (cd dist && sha256sum ./tape_*.tar.gz > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber

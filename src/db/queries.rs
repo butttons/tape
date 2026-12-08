@@ -1,0 +1,1968 @@
+//! Query helpers for the tape memory database.
+//!
+//! Everything here is synchronous. The write helpers are idempotent
+//! (`INSERT OR IGNORE`) so adapters can re-ingest the same file without
+//! duplicating rows or FTS entries.
+
+use std::cmp::Ordering;
+use std::path::Path;
+
+use anyhow::{anyhow, Result};
+use rusqlite::types::ValueRef;
+use rusqlite::{params, OptionalExtension, Row};
+use serde_json::Value;
+use uuid::Uuid;
+
+use super::{
+    Db, EdgeRow, GetResult, IngestCursor, ListSessionsFilter, MessageRow, NoteRow, PullCursor,
+    PushCursor, SearchFilter, SearchHit, SessionBundle, SessionRow, ToolCallRow,
+};
+
+/// `SearchHit::kind` for message hits.
+pub const KIND_MESSAGE: &str = "message";
+/// `SearchHit::kind` for tool call hits.
+pub const KIND_TOOL_CALL: &str = "tool_call";
+/// `SearchHit::kind` for session hits (only produced by `get_by_id`).
+pub const KIND_SESSION: &str = "session";
+/// `SearchHit::kind` / `GetResult::kind` for note hits.
+pub const KIND_NOTE: &str = "note";
+
+/// Namespace for all deterministic tape UUIDs. Never change this: ids across
+/// machines and re-ingests depend on it.
+const TAPE_NAMESPACE: Uuid = Uuid::from_u128(0x9b1deb4d_3b7d_5d8f_9f3a_6c2e1f4a7b9d);
+
+const SESSION_COLS: &str = "id, parent_session_id, root_session_id, parent_tool_call_id, \
+     agent_name, harness, native_id, repo_slug, project_path, git_branch, author_id, \
+     machine_id, started_at, json(meta)";
+
+const MESSAGE_COLS: &str = "id, session_id, parent_id, role, content, author_id, machine_id, \
+     timestamp, json(meta)";
+
+const TOOL_CALL_COLS: &str = "id, session_id, message_id, name, json(args), output, is_error, \
+     author_id, machine_id, timestamp";
+
+const NOTE_COLS: &str = "id, content, scope, repo_slug, source_msg_id, supersedes_id, \
+     is_tombstone, author_id, machine_id, created_at";
+
+const EDGE_COLS: &str = "id, src_id, rel, dst_id, scope, author_id, machine_id, created_at";
+
+/// Repository matching used by list/search/push filters.
+///
+/// `?N` is the filter parameter. A full slug matches exactly; a trailing
+/// segment (`repo`) matches `github.com/org/repo`.
+macro_rules! repo_match {
+    ($n:literal, $col:literal) => {
+        concat!(
+            "(?",
+            $n,
+            " IS NULL OR ",
+            $col,
+            " = ?",
+            $n,
+            " OR ",
+            $col,
+            " LIKE '%/' || ?",
+            $n,
+            ")"
+        )
+    };
+}
+
+impl Db {
+    // -----------------------------------------------------------------------
+    // Writes (idempotent)
+    // -----------------------------------------------------------------------
+
+    /// Insert a session. Returns `false` when the id already existed.
+    pub fn insert_session(&self, s: &SessionRow) -> Result<bool> {
+        let meta = json_param(&s.meta);
+        let changed = self.conn.execute(
+            "INSERT OR IGNORE INTO sessions (
+                 id, parent_session_id, root_session_id, parent_tool_call_id, agent_name,
+                 harness, native_id, repo_slug, project_path, git_branch, author_id,
+                 machine_id, started_at, meta
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, jsonb(?14))",
+            params![
+                &s.id,
+                s.parent_session_id.as_deref(),
+                s.root_session_id.as_deref(),
+                s.parent_tool_call_id.as_deref(),
+                s.agent_name.as_deref(),
+                &s.harness,
+                s.native_id.as_deref(),
+                s.repo_slug.as_deref(),
+                &s.project_path,
+                s.git_branch.as_deref(),
+                &s.author_id,
+                &s.machine_id,
+                s.started_at,
+                meta.as_deref(),
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Insert a message. Returns `false` when the id already existed.
+    pub fn insert_message(&self, m: &MessageRow) -> Result<bool> {
+        let meta = json_param(&m.meta);
+        let changed = self.conn.execute(
+            "INSERT OR IGNORE INTO messages (
+                 id, session_id, parent_id, role, content, author_id, machine_id,
+                 timestamp, meta
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, jsonb(?9))",
+            params![
+                &m.id,
+                &m.session_id,
+                m.parent_id.as_deref(),
+                &m.role,
+                &m.content,
+                &m.author_id,
+                &m.machine_id,
+                m.timestamp,
+                meta.as_deref(),
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Insert a tool call. Returns `false` when the id already existed.
+    pub fn insert_tool_call(&self, tc: &ToolCallRow) -> Result<bool> {
+        let args = tc.args.to_string();
+        let changed = self.conn.execute(
+            "INSERT OR IGNORE INTO tool_calls (
+                 id, session_id, message_id, name, args, output, is_error,
+                 author_id, machine_id, timestamp
+             ) VALUES (?1, ?2, ?3, ?4, jsonb(?5), ?6, ?7, ?8, ?9, ?10)",
+            params![
+                &tc.id,
+                &tc.session_id,
+                &tc.message_id,
+                &tc.name,
+                args,
+                tc.output.as_deref(),
+                i64::from(tc.is_error),
+                &tc.author_id,
+                &tc.machine_id,
+                tc.timestamp,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Attach (or replace) the result payload of a tool call.
+    ///
+    /// Tool results normally arrive in a later JSONL record, so adapters call
+    /// this after `insert_tool_call`. The `tool_calls_au` trigger keeps
+    /// `tool_outputs_fts` in sync (old terms removed, new terms indexed).
+    /// Returns `false` if no row with `id` exists.
+    pub fn update_tool_call_result(&self, id: &str, output: &str, is_error: bool) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE tool_calls SET output = ?2, is_error = ?3 WHERE id = ?1",
+            params![id, output, i64::from(is_error)],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Insert a note. Returns `false` when the id already existed.
+    pub fn insert_note(&self, n: &NoteRow) -> Result<bool> {
+        let changed = self.conn.execute(
+            "INSERT OR IGNORE INTO notes (
+                 id, content, scope, repo_slug, source_msg_id, supersedes_id,
+                 is_tombstone, author_id, machine_id, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                &n.id,
+                &n.content,
+                &n.scope,
+                n.repo_slug.as_deref(),
+                n.source_msg_id.as_deref(),
+                n.supersedes_id.as_deref(),
+                i64::from(n.is_tombstone),
+                &n.author_id,
+                &n.machine_id,
+                n.created_at,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Insert an edge. Returns `false` when `(src_id, rel, dst_id)` existed.
+    pub fn insert_edge(&self, e: &EdgeRow) -> Result<bool> {
+        let changed = self.conn.execute(
+            "INSERT OR IGNORE INTO edges (
+                 id, src_id, rel, dst_id, scope, author_id, machine_id, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                &e.id,
+                &e.src_id,
+                &e.rel,
+                &e.dst_id,
+                &e.scope,
+                &e.author_id,
+                &e.machine_id,
+                e.created_at,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    // -----------------------------------------------------------------------
+    // Reads
+    // -----------------------------------------------------------------------
+
+    /// List sessions.
+    ///
+    /// Default: root sessions only (`parent_session_id IS NULL`), newest first.
+    /// `all`: every session. `tree_session_id`: one session tree, oldest first.
+    pub fn list_sessions(&self, filter: &ListSessionsFilter) -> Result<Vec<SessionRow>> {
+        let limit = filter.limit.map(|l| l as i64).unwrap_or(-1);
+        let repo = filter.repo.as_deref();
+        let harness = filter.harness.as_deref();
+
+        if let Some(tree_id) = filter.tree_session_id.as_deref() {
+            // Accept an id prefix here too, then resolve the tree root so
+            // `--tree <child>` still shows the whole tree.
+            let resolved = self
+                .resolve_id("sessions", tree_id)?
+                .unwrap_or_else(|| tree_id.to_string());
+            let root: String = self
+                .conn
+                .query_row(
+                    "SELECT COALESCE(root_session_id, id) FROM sessions WHERE id = ?1",
+                    [resolved],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| tree_id.to_string());
+            let sql = format!(
+                "SELECT {SESSION_COLS} FROM sessions
+                 WHERE (id = ?1 OR root_session_id = ?1)
+                   AND {repo_filter}
+                   AND (?3 IS NULL OR harness = ?3)
+                 ORDER BY started_at ASC, id ASC
+                 LIMIT ?4",
+                repo_filter = repo_match!(2, "repo_slug"),
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![root, repo, harness, limit], |row| {
+                SessionRow::from_row(row)
+            })?;
+            return Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+        }
+
+        let parent_clause = if filter.all {
+            "1 = 1"
+        } else {
+            "parent_session_id IS NULL"
+        };
+        let sql = format!(
+            "SELECT {SESSION_COLS} FROM sessions
+             WHERE {parent_clause}
+               AND {repo_filter}
+               AND (?2 IS NULL OR harness = ?2)
+             ORDER BY started_at DESC, id DESC
+             LIMIT ?3",
+            repo_filter = repo_match!(1, "repo_slug"),
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![repo, harness, limit], |row| {
+            SessionRow::from_row(row)
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Full-text search over messages, tool outputs (optional) and active notes.
+    ///
+    /// The query is sanitised: punctuation is stripped and each term becomes a
+    /// quoted FTS5 token (the final term is a prefix query). Uppercase `AND`,
+    /// `OR` and `NOT` are preserved as operators. Results are ranked with
+    /// `bm25()` and truncated to `limit` (default 20).
+    pub fn search(&self, filter: &SearchFilter) -> Result<Vec<SearchHit>> {
+        let Some(query) = sanitize_fts_query(&filter.query) else {
+            return Ok(Vec::new());
+        };
+        let limit = filter.limit.unwrap_or(20) as i64;
+        let repo = filter.repo.as_deref();
+        let author = filter.author.as_deref();
+
+        let mut scored: Vec<(f64, SearchHit)> = Vec::new();
+
+        let message_sql = format!(
+            "SELECT m.id, m.session_id, COALESCE(s.root_session_id, s.id),
+                    s.repo_slug, m.author_id,
+                    m.role, m.timestamp,
+                    snippet(messages_fts, 0, '[', ']', '...', 12) AS snip,
+                    bm25(messages_fts) AS score
+             FROM messages_fts
+             JOIN messages m ON m.rowid = messages_fts.rowid
+             LEFT JOIN sessions s ON s.id = m.session_id
+             WHERE messages_fts MATCH ?1
+               AND {repo_filter}
+               AND (?3 IS NULL OR m.author_id = ?3)
+             ORDER BY score
+             LIMIT ?4",
+            repo_filter = repo_match!(2, "s.repo_slug"),
+        );
+        {
+            let mut stmt = self.conn.prepare(&message_sql)?;
+            let rows = stmt.query_map(params![query, repo, author, limit], |row| {
+                Ok((
+                    row.get::<_, f64>(8)?,
+                    SearchHit {
+                        kind: KIND_MESSAGE.to_string(),
+                        id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        root_session_id: row.get(2)?,
+                        repo_slug: row.get(3)?,
+                        author_id: row.get(4)?,
+                        role_or_name: row.get(5)?,
+                        timestamp: row.get(6)?,
+                        snippet: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                    },
+                ))
+            })?;
+            for row in rows {
+                scored.push(row?);
+            }
+        }
+
+        if filter.include_tools {
+            let tool_sql = format!(
+                "SELECT tc.id, tc.session_id, COALESCE(s.root_session_id, s.id),
+                        s.repo_slug, tc.author_id,
+                        tc.name, tc.timestamp,
+                        snippet(tool_outputs_fts, 1, '[', ']', '...', 12) AS snip,
+                        bm25(tool_outputs_fts) AS score
+                 FROM tool_outputs_fts
+                 JOIN tool_calls tc ON tc.rowid = tool_outputs_fts.rowid
+                 LEFT JOIN sessions s ON s.id = tc.session_id
+                 WHERE tool_outputs_fts MATCH ?1
+                   AND {repo_filter}
+                   AND (?3 IS NULL OR tc.author_id = ?3)
+                 ORDER BY score
+                 LIMIT ?4",
+                repo_filter = repo_match!(2, "s.repo_slug"),
+            );
+            let mut stmt = self.conn.prepare(&tool_sql)?;
+            let rows = stmt.query_map(params![query, repo, author, limit], |row| {
+                let name: String = row.get(5)?;
+                let snippet: Option<String> = row.get(7)?;
+                let snippet = match snippet {
+                    Some(s) if !s.trim().is_empty() => s,
+                    _ => name.clone(),
+                };
+                Ok((
+                    row.get::<_, f64>(8)?,
+                    SearchHit {
+                        kind: KIND_TOOL_CALL.to_string(),
+                        id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        root_session_id: row.get(2)?,
+                        repo_slug: row.get(3)?,
+                        author_id: row.get(4)?,
+                        role_or_name: name,
+                        timestamp: row.get(6)?,
+                        snippet,
+                    },
+                ))
+            })?;
+            for row in rows {
+                scored.push(row?);
+            }
+        }
+
+        // Notes with no repo are global and stay visible under a repo filter.
+        let note_sql = "SELECT n.id, n.repo_slug, n.author_id, n.scope, n.created_at,
+                    snippet(notes_fts, 0, '[', ']', '...', 12) AS snip,
+                    bm25(notes_fts) AS score
+             FROM notes_fts
+             JOIN notes n ON n.rowid = notes_fts.rowid
+             WHERE notes_fts MATCH ?1
+               AND n.is_tombstone = 0
+               AND NOT EXISTS (SELECT 1 FROM notes x WHERE x.supersedes_id = n.id)
+               AND (?2 IS NULL OR n.repo_slug IS NULL OR n.repo_slug = ?2)
+               AND (?3 IS NULL OR n.author_id = ?3)
+             ORDER BY score
+             LIMIT ?4";
+        {
+            let mut stmt = self.conn.prepare(note_sql)?;
+            let rows = stmt.query_map(params![query, repo, author, limit], |row| {
+                Ok((
+                    row.get::<_, f64>(6)?,
+                    SearchHit {
+                        kind: KIND_NOTE.to_string(),
+                        id: row.get(0)?,
+                        session_id: None,
+                        root_session_id: None,
+                        repo_slug: row.get(1)?,
+                        author_id: row.get(2)?,
+                        role_or_name: row.get(3)?,
+                        timestamp: row.get(4)?,
+                        snippet: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    },
+                ))
+            })?;
+            for row in rows {
+                scored.push(row?);
+            }
+        }
+
+        scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+        scored.truncate(limit as usize);
+        Ok(scored.into_iter().map(|(_, hit)| hit).collect())
+    }
+
+    /// Look up a single item by exact id or unique id prefix.
+    ///
+    /// Searches messages, tool calls, sessions and notes, in that order.
+    /// An ambiguous prefix is an error rather than a silent pick.
+    pub fn get_by_id(&self, id: &str, around: usize) -> Result<Option<GetResult>> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Ok(None);
+        }
+
+        if let Some(full_id) = self.resolve_id("messages", id)? {
+            let Some(message) = self.get_message(&full_id)? else {
+                return Ok(None);
+            };
+            let window = self.message_window(&message.session_id, &full_id, around)?;
+            let window_ids: Vec<String> = window.iter().map(|m| m.id.clone()).collect();
+            let tool_calls = self.tool_calls_for_messages(&window_ids)?;
+            let mut result = GetResult::new(KIND_MESSAGE, message.id.clone());
+            result.message = Some(message);
+            result.around = window;
+            result.tool_calls = tool_calls;
+            return Ok(Some(result));
+        }
+
+        if let Some(full_id) = self.resolve_id("tool_calls", id)? {
+            let Some(tool_call) = self.get_tool_call(&full_id)? else {
+                return Ok(None);
+            };
+            let mut result = GetResult::new(KIND_TOOL_CALL, tool_call.id.clone());
+            let mut window = Vec::new();
+            if let Some(message) = self.get_message(&tool_call.message_id)? {
+                window = self.message_window(&message.session_id, &message.id, around)?;
+                result.message = Some(message);
+            }
+            let window_ids: Vec<String> = window.iter().map(|m| m.id.clone()).collect();
+            let mut tool_calls = self.tool_calls_for_messages(&window_ids)?;
+            if !tool_calls.iter().any(|tc| tc.id == tool_call.id) {
+                tool_calls.push(tool_call.clone());
+            }
+            result.tool_call = Some(tool_call);
+            result.around = window;
+            result.tool_calls = tool_calls;
+            return Ok(Some(result));
+        }
+
+        if let Some(full_id) = self.resolve_id("sessions", id)? {
+            let Some((session, messages, tool_calls, _edges)) =
+                self.get_session_with_data(&full_id)?
+            else {
+                return Ok(None);
+            };
+            let mut result = GetResult::new(KIND_SESSION, session.id.clone());
+            result.session = Some(session);
+            result.around = messages;
+            result.tool_calls = tool_calls;
+            return Ok(Some(result));
+        }
+
+        if let Some(full_id) = self.resolve_id("notes", id)? {
+            let Some(note) = self.get_note(&full_id)? else {
+                return Ok(None);
+            };
+            let mut result = GetResult::new(KIND_NOTE, note.id.clone());
+            result.note = Some(note);
+            return Ok(Some(result));
+        }
+
+        Ok(None)
+    }
+
+    pub fn get_note(&self, id: &str) -> Result<Option<NoteRow>> {
+        let sql = format!("SELECT {NOTE_COLS} FROM notes WHERE id = ?1");
+        let note = self
+            .conn
+            .query_row(&sql, [id], NoteRow::from_row)
+            .optional()?;
+        Ok(note)
+    }
+
+    pub fn get_session(&self, id: &str) -> Result<Option<SessionRow>> {
+        let sql = format!("SELECT {SESSION_COLS} FROM sessions WHERE id = ?1");
+        let session = self
+            .conn
+            .query_row(&sql, [id], SessionRow::from_row)
+            .optional()?;
+        Ok(session)
+    }
+
+    /// Find the session an adapter already ingested for a harness-native id.
+    /// Used to link subagent / forked sessions to their parent.
+    pub fn find_session_by_native_id(
+        &self,
+        harness: &str,
+        native_id: &str,
+    ) -> Result<Option<SessionRow>> {
+        let sql = format!(
+            "SELECT {SESSION_COLS} FROM sessions
+             WHERE harness = ?1 AND native_id = ?2
+             ORDER BY started_at ASC LIMIT 1"
+        );
+        let session = self
+            .conn
+            .query_row(&sql, params![harness, native_id], |row| {
+                SessionRow::from_row(row)
+            })
+            .optional()?;
+        Ok(session)
+    }
+
+    pub fn get_message(&self, id: &str) -> Result<Option<MessageRow>> {
+        let sql = format!("SELECT {MESSAGE_COLS} FROM messages WHERE id = ?1");
+        let message = self
+            .conn
+            .query_row(&sql, [id], MessageRow::from_row)
+            .optional()?;
+        Ok(message)
+    }
+
+    pub fn get_tool_call(&self, id: &str) -> Result<Option<ToolCallRow>> {
+        let sql = format!("SELECT {TOOL_CALL_COLS} FROM tool_calls WHERE id = ?1");
+        let tool_call = self
+            .conn
+            .query_row(&sql, [id], ToolCallRow::from_row)
+            .optional()?;
+        Ok(tool_call)
+    }
+
+    pub fn get_edges_for_src(&self, src_id: &str) -> Result<Vec<EdgeRow>> {
+        let sql = format!(
+            "SELECT {EDGE_COLS} FROM edges WHERE src_id = ?1 ORDER BY created_at ASC, id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([src_id], EdgeRow::from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Active (non-tombstoned, non-superseded) notes.
+    ///
+    /// With `repo_slug`, returns notes scoped to that repo plus global notes
+    /// (`repo_slug IS NULL`).
+    pub fn list_active_notes(&self, repo_slug: Option<&str>) -> Result<Vec<NoteRow>> {
+        let sql = format!(
+            "SELECT {NOTE_COLS} FROM active_notes
+             WHERE (?1 IS NULL OR repo_slug IS NULL OR repo_slug = ?1)
+             ORDER BY created_at DESC, id DESC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![repo_slug], NoteRow::from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Messages of a session, oldest first.
+    pub fn messages_for_session(&self, session_id: &str) -> Result<Vec<MessageRow>> {
+        let sql = format!(
+            "SELECT {MESSAGE_COLS} FROM messages
+             WHERE session_id = ?1 ORDER BY timestamp ASC, rowid ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([session_id], MessageRow::from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Tool calls of a session, oldest first.
+    pub fn tool_calls_for_session(&self, session_id: &str) -> Result<Vec<ToolCallRow>> {
+        let sql = format!(
+            "SELECT {TOOL_CALL_COLS} FROM tool_calls
+             WHERE session_id = ?1 ORDER BY timestamp ASC, rowid ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([session_id], ToolCallRow::from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Session plus every message, tool call and edge that touches it.
+    pub fn get_session_with_data(&self, session_id: &str) -> Result<Option<SessionBundle>> {
+        let Some(session) = self.get_session(session_id)? else {
+            return Ok(None);
+        };
+        let messages = self.messages_for_session(session_id)?;
+        let tool_calls = self.tool_calls_for_session(session_id)?;
+        let edge_sql = format!(
+            "SELECT {EDGE_COLS} FROM edges
+             WHERE src_id = ?1 OR dst_id = ?1
+                OR src_id IN (SELECT id FROM messages WHERE session_id = ?1)
+                OR dst_id IN (SELECT id FROM messages WHERE session_id = ?1)
+             ORDER BY created_at ASC, id ASC"
+        );
+        let mut stmt = self.conn.prepare(&edge_sql)?;
+        let rows = stmt.query_map([session_id], EdgeRow::from_row)?;
+        let edges = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Some((session, messages, tool_calls, edges)))
+    }
+
+    /// Execute a single read-only SQL statement against an existing database.
+    ///
+    /// Opens the file with `SQLITE_OPEN_READ_ONLY`, refuses statements SQLite
+    /// reports as writable, and returns column names plus JSON-encoded values.
+    pub fn run_readonly_sql(path: &Path, sql: &str) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
+        let db = Db::open_read_only(path)?;
+        let mut stmt = db.conn.prepare(sql)?;
+        if !stmt.readonly() {
+            return Err(anyhow!(
+                "refusing to execute a write statement; tape sql is read-only"
+            ));
+        }
+        let columns: Vec<String> = stmt
+            .column_names()
+            .into_iter()
+            .map(|name| name.to_string())
+            .collect();
+        let width = columns.len();
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let mut values = Vec::with_capacity(width);
+            for idx in 0..width {
+                values.push(value_ref_to_json(row.get_ref(idx)?));
+            }
+            out.push(values);
+        }
+        Ok((columns, out))
+    }
+
+    // -----------------------------------------------------------------------
+    // Cursors
+    // -----------------------------------------------------------------------
+
+    pub fn get_ingest_cursor(&self, file_path: &str) -> Result<Option<IngestCursor>> {
+        let cursor = self
+            .conn
+            .query_row(
+                "SELECT file_path, harness, byte_offset, file_size, mtime_ns
+                 FROM ingest_cursors WHERE file_path = ?1",
+                [file_path],
+                |row| {
+                    Ok(IngestCursor {
+                        file_path: row.get(0)?,
+                        harness: row.get(1)?,
+                        byte_offset: row.get(2)?,
+                        file_size: row.get(3)?,
+                        mtime_ns: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(cursor)
+    }
+
+    pub fn upsert_ingest_cursor(&self, cursor: &IngestCursor) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO ingest_cursors (file_path, harness, byte_offset, file_size, mtime_ns)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(file_path) DO UPDATE SET
+                 harness = excluded.harness,
+                 byte_offset = excluded.byte_offset,
+                 file_size = excluded.file_size,
+                 mtime_ns = excluded.mtime_ns",
+            params![
+                &cursor.file_path,
+                &cursor.harness,
+                cursor.byte_offset,
+                cursor.file_size,
+                cursor.mtime_ns,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_push_cursor(
+        &self,
+        remote_name: &str,
+        table_name: &str,
+    ) -> Result<Option<PushCursor>> {
+        let cursor = self
+            .conn
+            .query_row(
+                "SELECT remote_name, table_name, last_rowid, last_seq, updated_at
+                 FROM push_cursors WHERE remote_name = ?1 AND table_name = ?2",
+                params![remote_name, table_name],
+                |row| {
+                    Ok(PushCursor {
+                        remote_name: row.get(0)?,
+                        table_name: row.get(1)?,
+                        last_rowid: row.get(2)?,
+                        last_seq: row.get(3)?,
+                        updated_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(cursor)
+    }
+
+    pub fn upsert_push_cursor(&self, cursor: &PushCursor) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO push_cursors (remote_name, table_name, last_rowid, last_seq, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(remote_name, table_name) DO UPDATE SET
+                 last_rowid = excluded.last_rowid,
+                 last_seq = excluded.last_seq,
+                 updated_at = excluded.updated_at",
+            params![
+                &cursor.remote_name,
+                &cursor.table_name,
+                cursor.last_rowid,
+                cursor.last_seq,
+                cursor.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_pull_cursor(&self, remote_name: &str, prefix: &str) -> Result<Option<PullCursor>> {
+        let cursor = self
+            .conn
+            .query_row(
+                "SELECT remote_name, prefix, last_segment_key, updated_at
+                 FROM pull_cursors WHERE remote_name = ?1 AND prefix = ?2",
+                params![remote_name, prefix],
+                |row| {
+                    Ok(PullCursor {
+                        remote_name: row.get(0)?,
+                        prefix: row.get(1)?,
+                        last_segment_key: row.get(2)?,
+                        updated_at: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(cursor)
+    }
+
+    pub fn upsert_pull_cursor(&self, cursor: &PullCursor) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO pull_cursors (remote_name, prefix, last_segment_key, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(remote_name, prefix) DO UPDATE SET
+                 last_segment_key = excluded.last_segment_key,
+                 updated_at = excluded.updated_at",
+            params![
+                &cursor.remote_name,
+                &cursor.prefix,
+                &cursor.last_segment_key,
+                cursor.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Sync diffs
+    // -----------------------------------------------------------------------
+
+    /// Sessions written by `machine_id` with `rowid > after_rowid`, oldest first.
+    ///
+    /// No pagination limit is applied: a single call returns every matching
+    /// row. Push loops should still page by the returned `rowid` so a crash
+    /// mid-push only replays the last batch.
+    pub fn fetch_new_sessions(
+        &self,
+        after_rowid: i64,
+        machine_id: &str,
+        repo_filter: Option<&str>,
+    ) -> Result<Vec<(i64, SessionRow)>> {
+        let sql = format!(
+            "SELECT rowid, {SESSION_COLS} FROM sessions
+             WHERE rowid > ?1 AND machine_id = ?2
+               AND {repo_filter}
+             ORDER BY rowid ASC",
+            repo_filter = repo_match!(3, "repo_slug"),
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![after_rowid, machine_id, repo_filter], |row| {
+            Ok((row.get::<_, i64>(0)?, SessionRow::from_row_at(row, 1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Messages written by `machine_id` with `rowid > after_rowid`, oldest first.
+    /// The optional repo filter is resolved through the message's session.
+    pub fn fetch_new_messages(
+        &self,
+        after_rowid: i64,
+        machine_id: &str,
+        repo_filter: Option<&str>,
+    ) -> Result<Vec<(i64, MessageRow)>> {
+        let sql = format!(
+            "SELECT m.rowid, m.id, m.session_id, m.parent_id, m.role, m.content,
+                    m.author_id, m.machine_id, m.timestamp, json(m.meta)
+             FROM messages m
+             LEFT JOIN sessions s ON s.id = m.session_id
+             WHERE m.rowid > ?1 AND m.machine_id = ?2
+               AND {repo_filter}
+             ORDER BY m.rowid ASC",
+            repo_filter = repo_match!(3, "s.repo_slug"),
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![after_rowid, machine_id, repo_filter], |row| {
+            Ok((row.get::<_, i64>(0)?, MessageRow::from_row_at(row, 1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Tool calls written by `machine_id` with `rowid > after_rowid`.
+    pub fn fetch_new_tool_calls(
+        &self,
+        after_rowid: i64,
+        machine_id: &str,
+        repo_filter: Option<&str>,
+    ) -> Result<Vec<(i64, ToolCallRow)>> {
+        let sql = format!(
+            "SELECT tc.rowid, tc.id, tc.session_id, tc.message_id, tc.name, json(tc.args),
+                    tc.output, tc.is_error, tc.author_id, tc.machine_id, tc.timestamp
+             FROM tool_calls tc
+             LEFT JOIN sessions s ON s.id = tc.session_id
+             WHERE tc.rowid > ?1 AND tc.machine_id = ?2
+               AND {repo_filter}
+             ORDER BY tc.rowid ASC",
+            repo_filter = repo_match!(3, "s.repo_slug"),
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![after_rowid, machine_id, repo_filter], |row| {
+            Ok((row.get::<_, i64>(0)?, ToolCallRow::from_row_at(row, 1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Notes written by `machine_id` with `rowid > after_rowid`.
+    pub fn fetch_new_notes(
+        &self,
+        after_rowid: i64,
+        machine_id: &str,
+        scope_filter: Option<&str>,
+    ) -> Result<Vec<(i64, NoteRow)>> {
+        let sql = format!(
+            "SELECT rowid, {NOTE_COLS} FROM notes
+             WHERE rowid > ?1 AND machine_id = ?2
+               AND (?3 IS NULL OR scope = ?3)
+             ORDER BY rowid ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![after_rowid, machine_id, scope_filter], |row| {
+            Ok((row.get::<_, i64>(0)?, NoteRow::from_row_at(row, 1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Edges written by `machine_id` with `rowid > after_rowid`.
+    pub fn fetch_new_edges(
+        &self,
+        after_rowid: i64,
+        machine_id: &str,
+        scope_filter: Option<&str>,
+    ) -> Result<Vec<(i64, EdgeRow)>> {
+        let sql = format!(
+            "SELECT rowid, {EDGE_COLS} FROM edges
+             WHERE rowid > ?1 AND machine_id = ?2
+               AND (?3 IS NULL OR scope = ?3)
+             ORDER BY rowid ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![after_rowid, machine_id, scope_filter], |row| {
+            Ok((row.get::<_, i64>(0)?, EdgeRow::from_row_at(row, 1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal helpers
+    // -----------------------------------------------------------------------
+
+    /// Exact id first, then unique prefix. Ambiguous prefixes are an error.
+    fn resolve_id(&self, table: &str, id: &str) -> Result<Option<String>> {
+        let exact_sql = format!("SELECT id FROM {table} WHERE id = ?1");
+        let exact: Option<String> = self
+            .conn
+            .query_row(&exact_sql, [id], |row| row.get(0))
+            .optional()?;
+        if exact.is_some() {
+            return Ok(exact);
+        }
+
+        let prefix_sql =
+            format!("SELECT id FROM {table} WHERE id LIKE ?1 ESCAPE '\\' ORDER BY id LIMIT 2");
+        let pattern = format!("{}%", escape_like(id));
+        let mut stmt = self.conn.prepare(&prefix_sql)?;
+        let ids: Vec<String> = stmt
+            .query_map([pattern], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        match ids.len() {
+            0 => Ok(None),
+            1 => Ok(ids.into_iter().next()),
+            _ => Err(anyhow!(
+                "ambiguous id prefix '{id}': matches at least two {table}"
+            )),
+        }
+    }
+
+    fn message_window(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        around: usize,
+    ) -> Result<Vec<MessageRow>> {
+        let rowid: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT rowid FROM messages WHERE id = ?1",
+                [message_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(rowid) = rowid else {
+            return Ok(Vec::new());
+        };
+
+        let mut window: Vec<MessageRow> = Vec::new();
+        if around > 0 {
+            let sql = format!(
+                "SELECT {MESSAGE_COLS} FROM messages
+                 WHERE session_id = ?1 AND rowid < ?2
+                 ORDER BY rowid DESC LIMIT ?3"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut before: Vec<MessageRow> = stmt
+                .query_map(params![session_id, rowid, around as i64], |row| {
+                    MessageRow::from_row(row)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            before.reverse();
+            window.extend(before);
+        }
+
+        if let Some(message) = self.get_message(message_id)? {
+            window.push(message);
+        }
+
+        if around > 0 {
+            let sql = format!(
+                "SELECT {MESSAGE_COLS} FROM messages
+                 WHERE session_id = ?1 AND rowid > ?2
+                 ORDER BY rowid ASC LIMIT ?3"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let after: Vec<MessageRow> = stmt
+                .query_map(params![session_id, rowid, around as i64], |row| {
+                    MessageRow::from_row(row)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            window.extend(after);
+        }
+
+        Ok(window)
+    }
+
+    fn tool_calls_for_messages(&self, message_ids: &[String]) -> Result<Vec<ToolCallRow>> {
+        if message_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = (1..=message_ids.len())
+            .map(|idx| format!("?{idx}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT {TOOL_CALL_COLS} FROM tool_calls
+             WHERE message_id IN ({placeholders})
+             ORDER BY timestamp ASC, rowid ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(message_ids.iter()), |row| {
+            ToolCallRow::from_row(row)
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Row mapping
+// ---------------------------------------------------------------------------
+
+impl SessionRow {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Self::from_row_at(row, 0)
+    }
+
+    fn from_row_at(row: &Row<'_>, off: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(off)?,
+            parent_session_id: row.get(off + 1)?,
+            root_session_id: row.get(off + 2)?,
+            parent_tool_call_id: row.get(off + 3)?,
+            agent_name: row.get(off + 4)?,
+            harness: row.get(off + 5)?,
+            native_id: row.get(off + 6)?,
+            repo_slug: row.get(off + 7)?,
+            project_path: row.get(off + 8)?,
+            git_branch: row.get(off + 9)?,
+            author_id: row.get(off + 10)?,
+            machine_id: row.get(off + 11)?,
+            started_at: row.get(off + 12)?,
+            meta: json_opt(row, off + 13)?,
+        })
+    }
+}
+
+impl MessageRow {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Self::from_row_at(row, 0)
+    }
+
+    fn from_row_at(row: &Row<'_>, off: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(off)?,
+            session_id: row.get(off + 1)?,
+            parent_id: row.get(off + 2)?,
+            role: row.get(off + 3)?,
+            content: row.get(off + 4)?,
+            author_id: row.get(off + 5)?,
+            machine_id: row.get(off + 6)?,
+            timestamp: row.get(off + 7)?,
+            meta: json_opt(row, off + 8)?,
+        })
+    }
+}
+
+impl ToolCallRow {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Self::from_row_at(row, 0)
+    }
+
+    fn from_row_at(row: &Row<'_>, off: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(off)?,
+            session_id: row.get(off + 1)?,
+            message_id: row.get(off + 2)?,
+            name: row.get(off + 3)?,
+            args: json_required(row, off + 4)?,
+            output: row.get(off + 5)?,
+            is_error: row.get::<_, i64>(off + 6)? != 0,
+            author_id: row.get(off + 7)?,
+            machine_id: row.get(off + 8)?,
+            timestamp: row.get(off + 9)?,
+        })
+    }
+}
+
+impl NoteRow {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Self::from_row_at(row, 0)
+    }
+
+    fn from_row_at(row: &Row<'_>, off: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(off)?,
+            content: row.get(off + 1)?,
+            scope: row.get(off + 2)?,
+            repo_slug: row.get(off + 3)?,
+            source_msg_id: row.get(off + 4)?,
+            supersedes_id: row.get(off + 5)?,
+            is_tombstone: row.get::<_, i64>(off + 6)? != 0,
+            author_id: row.get(off + 7)?,
+            machine_id: row.get(off + 8)?,
+            created_at: row.get(off + 9)?,
+        })
+    }
+}
+
+impl EdgeRow {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Self::from_row_at(row, 0)
+    }
+
+    fn from_row_at(row: &Row<'_>, off: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(off)?,
+            src_id: row.get(off + 1)?,
+            rel: row.get(off + 2)?,
+            dst_id: row.get(off + 3)?,
+            scope: row.get(off + 4)?,
+            author_id: row.get(off + 5)?,
+            machine_id: row.get(off + 6)?,
+            created_at: row.get(off + 7)?,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Free helpers
+// ---------------------------------------------------------------------------
+
+/// Fresh time-ordered UUID (UUIDv7).
+pub fn new_uuid_v7() -> String {
+    Uuid::now_v7().to_string()
+}
+
+/// Stable UUID derived from `kind` + `key`.
+///
+/// Adapters must use this (or [`deterministic_session_id`]) for any id that is
+/// re-derived on every ingest pass; otherwise `INSERT OR IGNORE` cannot dedupe
+/// re-read files.
+pub fn deterministic_id(kind: &str, key: &str) -> String {
+    Uuid::new_v5(&TAPE_NAMESPACE, format!("{kind}:{key}").as_bytes()).to_string()
+}
+
+/// Stable session id for a harness-native session id.
+pub fn deterministic_session_id(harness: &str, native_id: &str) -> String {
+    deterministic_id("session", &format!("{harness}:{native_id}"))
+}
+
+/// Turn arbitrary user input into a safe FTS5 MATCH expression.
+///
+/// Returns `None` when nothing searchable remains. Uppercase `AND` / `OR` /
+/// `NOT` survive as boolean operators; every other run of alphanumerics becomes
+/// a quoted term, and the trailing term gets a `*` prefix match.
+pub fn sanitize_fts_query(raw: &str) -> Option<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    for word in raw.split_whitespace() {
+        let upper = word.to_ascii_uppercase();
+        if matches!(upper.as_str(), "AND" | "OR" | "NOT") && !tokens.is_empty() {
+            tokens.push(upper);
+            continue;
+        }
+        let mut current = String::new();
+        for ch in word.chars() {
+            if ch.is_alphanumeric() || ch == '_' {
+                current.push(ch);
+            } else if !current.is_empty() {
+                if current.chars().any(|c| c.is_alphanumeric()) {
+                    tokens.push(std::mem::take(&mut current));
+                } else {
+                    current.clear();
+                }
+            }
+        }
+        if !current.is_empty() && current.chars().any(|c| c.is_alphanumeric()) {
+            tokens.push(current);
+        }
+    }
+
+    while is_operator(tokens.last().map(String::as_str)) {
+        tokens.pop();
+    }
+    while is_operator(tokens.first().map(String::as_str)) {
+        tokens.remove(0);
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let last = tokens.len() - 1;
+    let parts: Vec<String> = tokens
+        .iter()
+        .enumerate()
+        .map(|(idx, token)| {
+            if is_operator(Some(token.as_str())) {
+                token.clone()
+            } else if idx == last {
+                format!("\"{token}\"*")
+            } else {
+                format!("\"{token}\"")
+            }
+        })
+        .collect();
+    Some(parts.join(" "))
+}
+
+fn is_operator(token: Option<&str>) -> bool {
+    matches!(token, Some("AND") | Some("OR") | Some("NOT"))
+}
+
+fn json_param(value: &Option<Value>) -> Option<String> {
+    value.as_ref().map(|v| v.to_string())
+}
+
+fn json_opt(row: &Row<'_>, idx: usize) -> rusqlite::Result<Option<Value>> {
+    let raw: Option<String> = row.get(idx)?;
+    match raw {
+        None => Ok(None),
+        Some(text) => serde_json::from_str(&text).map(Some).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(
+                idx,
+                rusqlite::types::Type::Text,
+                Box::new(err),
+            )
+        }),
+    }
+}
+
+fn json_required(row: &Row<'_>, idx: usize) -> rusqlite::Result<Value> {
+    json_opt(row, idx)?.ok_or_else(|| {
+        rusqlite::Error::InvalidColumnType(
+            idx,
+            "expected JSON value".to_string(),
+            rusqlite::types::Type::Null,
+        )
+    })
+}
+
+fn escape_like(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn value_ref_to_json(value: ValueRef<'_>) -> Value {
+    match value {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(i) => Value::from(i),
+        ValueRef::Real(f) => serde_json::Number::from_f64(f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        ValueRef::Text(bytes) => Value::String(String::from_utf8_lossy(bytes).into_owned()),
+        ValueRef::Blob(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) => Value::String(text.to_string()),
+            Err(_) => Value::String(
+                bytes
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>(),
+            ),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn session(id: &str, started_at: i64) -> SessionRow {
+        SessionRow {
+            id: id.to_string(),
+            parent_session_id: None,
+            root_session_id: None,
+            parent_tool_call_id: None,
+            agent_name: Some("test-agent".to_string()),
+            harness: "pi".to_string(),
+            native_id: Some(format!("native-{id}")),
+            repo_slug: Some("github.com/acme/tape".to_string()),
+            project_path: "/tmp/project".to_string(),
+            git_branch: Some("main".to_string()),
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            started_at,
+            meta: None,
+        }
+    }
+
+    fn message(id: &str, session_id: &str, role: &str, content: &str) -> MessageRow {
+        MessageRow {
+            id: id.to_string(),
+            session_id: session_id.to_string(),
+            parent_id: None,
+            role: role.to_string(),
+            content: content.to_string(),
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            timestamp: 1_700_000_000_000,
+            meta: None,
+        }
+    }
+
+    fn tool_call(id: &str, session_id: &str, message_id: &str, name: &str) -> ToolCallRow {
+        ToolCallRow {
+            id: id.to_string(),
+            session_id: session_id.to_string(),
+            message_id: message_id.to_string(),
+            name: name.to_string(),
+            args: json!({"cmd": "ls"}),
+            output: None,
+            is_error: false,
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            timestamp: 1_700_000_000_000,
+        }
+    }
+
+    fn note(id: &str, content: &str) -> NoteRow {
+        NoteRow {
+            id: id.to_string(),
+            content: content.to_string(),
+            scope: "personal".to_string(),
+            repo_slug: None,
+            source_msg_id: None,
+            supersedes_id: None,
+            is_tombstone: false,
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            created_at: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn wal_mode_enabled_for_file_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        let db = Db::open(&path).unwrap();
+        let mode: String = db
+            .conn()
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn open_creates_parent_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/deeper/memory.db");
+        let db = Db::open(&path).unwrap();
+        drop(db);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn session_jsonb_roundtrip() {
+        let db = Db::open_in_memory().unwrap();
+        let mut s = session("s1", 100);
+        s.meta = Some(json!({"model": "gpt", "steps": [1, 2, 3], "ok": true}));
+        assert!(db.insert_session(&s).unwrap());
+
+        let storage: String = db
+            .conn()
+            .query_row(
+                "SELECT typeof(meta) FROM sessions WHERE id = 's1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(storage, "blob");
+
+        let got = db.get_session("s1").unwrap().unwrap();
+        assert_eq!(got.meta, s.meta);
+
+        let listed = db.list_sessions(&ListSessionsFilter::default()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].meta, s.meta);
+        assert_eq!(listed[0].harness, "pi");
+    }
+
+    #[test]
+    fn null_meta_roundtrips_as_none() {
+        let db = Db::open_in_memory().unwrap();
+        let s = session("s1", 100);
+        db.insert_session(&s).unwrap();
+        let got = db.get_session("s1").unwrap().unwrap();
+        assert!(got.meta.is_none());
+    }
+
+    #[test]
+    fn duplicate_inserts_are_ignored_and_not_double_indexed() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_session(&session("s1", 100)).unwrap();
+        let m = message("m1", "s1", "user", "deploy the worker to production");
+        assert!(db.insert_message(&m).unwrap());
+        assert!(!db.insert_message(&m).unwrap());
+
+        let hits = db
+            .search(&SearchFilter {
+                query: "deploy".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].kind, KIND_MESSAGE);
+        assert_eq!(hits[0].session_id.as_deref(), Some("s1"));
+        // A root session is its own root.
+        assert_eq!(hits[0].root_session_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn tool_output_update_refreshes_fts() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_session(&session("s1", 100)).unwrap();
+        db.insert_message(&message("m1", "s1", "assistant", "running tests"))
+            .unwrap();
+        let tc = tool_call("t1", "s1", "m1", "bash");
+        assert!(db.insert_tool_call(&tc).unwrap());
+
+        let find = |q: &str| {
+            db.search(&SearchFilter {
+                query: q.to_string(),
+                include_tools: true,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+
+        assert!(find("panic").is_empty());
+        assert!(db
+            .update_tool_call_result("t1", "thread panicked at src/main.rs", true)
+            .unwrap());
+        let hits = find("panic");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].kind, KIND_TOOL_CALL);
+        assert_eq!(hits[0].role_or_name, "bash");
+        assert!(!db.update_tool_call_result("missing", "x", false).unwrap());
+
+        // A second update must remove the old terms, not stack them.
+        assert!(db
+            .update_tool_call_result("t1", "all tests passed", false)
+            .unwrap());
+        assert!(find("panic").is_empty());
+        let hits = find("passed");
+        assert_eq!(hits.len(), 1);
+        let stored = db.get_tool_call("t1").unwrap().unwrap();
+        assert_eq!(stored.output.as_deref(), Some("all tests passed"));
+        assert!(!stored.is_error);
+    }
+
+    #[test]
+    fn tool_calls_are_not_searchable_unless_requested() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_session(&session("s1", 100)).unwrap();
+        db.insert_message(&message("m1", "s1", "assistant", "running"))
+            .unwrap();
+        db.insert_tool_call(&tool_call("t1", "s1", "m1", "bash"))
+            .unwrap();
+        db.update_tool_call_result("t1", "segfault in the parser", true)
+            .unwrap();
+
+        let without = db
+            .search(&SearchFilter {
+                query: "segfault".to_string(),
+                include_tools: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(without.is_empty());
+
+        let with = db
+            .search(&SearchFilter {
+                query: "segfault".to_string(),
+                include_tools: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(with.len(), 1);
+    }
+
+    #[test]
+    fn active_notes_hide_tombstones_and_superseded_rows() {
+        let db = Db::open_in_memory().unwrap();
+
+        let original = note("n-a", "use pool size 4");
+        db.insert_note(&original).unwrap();
+        let mut replacement = note("n-b", "use pool size 16");
+        replacement.supersedes_id = Some("n-a".to_string());
+        db.insert_note(&replacement).unwrap();
+
+        let active = db.list_active_notes(None).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, "n-b");
+
+        let mut tombstone = note("n-c", "deleted");
+        tombstone.supersedes_id = Some("n-b".to_string());
+        tombstone.is_tombstone = true;
+        db.insert_note(&tombstone).unwrap();
+        assert!(db.list_active_notes(None).unwrap().is_empty());
+
+        let mut repo_note = note("n-d", "worker uses hono");
+        repo_note.repo_slug = Some("github.com/acme/tape".to_string());
+        db.insert_note(&repo_note).unwrap();
+        let global = note("n-e", "prefer rg over grep");
+        db.insert_note(&global).unwrap();
+
+        let all_active = db.list_active_notes(None).unwrap();
+        assert_eq!(all_active.len(), 2);
+
+        let repo_active = db.list_active_notes(Some("github.com/acme/tape")).unwrap();
+        assert_eq!(repo_active.len(), 2);
+        let other = db.list_active_notes(Some("github.com/other/repo")).unwrap();
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].id, "n-e");
+    }
+
+    #[test]
+    fn note_search_skips_superseded_notes() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_note(&note("n-a", "deployment runs on fly"))
+            .unwrap();
+        let mut replacement = note("n-b", "deployment moved to cloudflare");
+        replacement.supersedes_id = Some("n-a".to_string());
+        db.insert_note(&replacement).unwrap();
+
+        let hits = db
+            .search(&SearchFilter {
+                query: "deployment".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].kind, KIND_NOTE);
+        assert_eq!(hits[0].id, "n-b");
+    }
+
+    #[test]
+    fn search_survives_punctuation_and_empty_queries() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_session(&session("s1", 100)).unwrap();
+        db.insert_message(&message("m1", "s1", "user", "hello world, again!"))
+            .unwrap();
+
+        for query in [
+            "hello!!!",
+            "(world)",
+            "hello,wolrd",
+            "\"unterminated",
+            "hello OR world",
+            "!!!",
+            "   ",
+        ] {
+            let hits = db
+                .search(&SearchFilter {
+                    query: query.to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(
+                hits.len() <= 1,
+                "query {query:?} returned {} hits",
+                hits.len()
+            );
+        }
+
+        let hits = db
+            .search(&SearchFilter {
+                query: "world".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn list_sessions_filters_roots_children_and_trees() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_session(&session("root", 100)).unwrap();
+        let mut child = session("child", 200);
+        child.parent_session_id = Some("root".to_string());
+        child.root_session_id = Some("root".to_string());
+        db.insert_session(&child).unwrap();
+        let mut grandchild = session("grandchild", 300);
+        grandchild.parent_session_id = Some("child".to_string());
+        grandchild.root_session_id = Some("root".to_string());
+        db.insert_session(&grandchild).unwrap();
+        let separate = session("separate", 400);
+        db.insert_session(&separate).unwrap();
+
+        let roots = db.list_sessions(&ListSessionsFilter::default()).unwrap();
+        let ids: Vec<&str> = roots.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["separate", "root"]);
+
+        let all = db
+            .list_sessions(&ListSessionsFilter {
+                all: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(all.len(), 4);
+
+        let tree = db
+            .list_sessions(&ListSessionsFilter {
+                tree_session_id: Some("child".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        let ids: Vec<&str> = tree.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["root", "child", "grandchild"]);
+
+        let limited = db
+            .list_sessions(&ListSessionsFilter {
+                limit: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(limited.len(), 1);
+    }
+
+    #[test]
+    fn list_sessions_repo_and_harness_filters() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_session(&session("s1", 100)).unwrap();
+        let mut other = session("s2", 200);
+        other.repo_slug = Some("github.com/acme/other".to_string());
+        other.harness = "claude-code".to_string();
+        db.insert_session(&other).unwrap();
+
+        let by_tail = db
+            .list_sessions(&ListSessionsFilter {
+                repo: Some("other".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(by_tail.len(), 1);
+        assert_eq!(by_tail[0].id, "s2");
+
+        let by_harness = db
+            .list_sessions(&ListSessionsFilter {
+                harness: Some("pi".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(by_harness.len(), 1);
+        assert_eq!(by_harness[0].id, "s1");
+    }
+
+    #[test]
+    fn get_by_id_resolves_exact_and_prefix_ids() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_session(&session("s1", 100)).unwrap();
+        let m = message(
+            "01234567-89ab-7def-8000-000000000000",
+            "s1",
+            "user",
+            "hello there",
+        );
+        db.insert_message(&m).unwrap();
+        db.insert_message(&message(
+            "ffffffff-89ab-7def-8000-000000000000",
+            "s1",
+            "assistant",
+            "hi",
+        ))
+        .unwrap();
+
+        let exact = db.get_by_id(&m.id, 0).unwrap().unwrap();
+        assert_eq!(exact.kind, KIND_MESSAGE);
+        assert_eq!(exact.message.as_ref().unwrap().id, m.id);
+
+        let prefixed = db.get_by_id("01234567", 0).unwrap().unwrap();
+        assert_eq!(prefixed.id, m.id);
+
+        let with_context = db.get_by_id("01234567", 5).unwrap().unwrap();
+        assert_eq!(with_context.around.len(), 2);
+        assert!(with_context.around.iter().any(|row| row.id == m.id));
+
+        let session_hit = db.get_by_id("s1", 0).unwrap().unwrap();
+        assert_eq!(session_hit.kind, KIND_SESSION);
+        assert_eq!(session_hit.around.len(), 2);
+
+        assert!(db.get_by_id("nope", 0).unwrap().is_none());
+        assert!(db.get_by_id("   ", 0).unwrap().is_none());
+    }
+
+    #[test]
+    fn ambiguous_prefix_is_an_error() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_session(&session("s1", 100)).unwrap();
+        db.insert_message(&message(
+            "aaaa1111-0000-7000-8000-000000000000",
+            "s1",
+            "user",
+            "a",
+        ))
+        .unwrap();
+        db.insert_message(&message(
+            "aaaa2222-0000-7000-8000-000000000000",
+            "s1",
+            "user",
+            "b",
+        ))
+        .unwrap();
+        let err = db.get_by_id("aaaa", 0).unwrap_err().to_string();
+        assert!(err.contains("ambiguous"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn get_by_id_finds_tool_calls_and_notes() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_session(&session("s1", 100)).unwrap();
+        db.insert_message(&message("m1", "s1", "assistant", "checking"))
+            .unwrap();
+        db.insert_tool_call(&tool_call("t1", "s1", "m1", "bash"))
+            .unwrap();
+        db.insert_note(&note("n1", "remember the milk")).unwrap();
+
+        let tc = db.get_by_id("t1", 0).unwrap().unwrap();
+        assert_eq!(tc.kind, KIND_TOOL_CALL);
+        assert_eq!(tc.tool_call.as_ref().unwrap().name, "bash");
+        assert_eq!(tc.tool_calls.len(), 1);
+
+        let n = db.get_by_id("n1", 0).unwrap().unwrap();
+        assert_eq!(n.kind, KIND_NOTE);
+        assert_eq!(n.note.as_ref().unwrap().content, "remember the milk");
+    }
+
+    #[test]
+    fn session_with_data_collects_edges() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_session(&session("s1", 100)).unwrap();
+        db.insert_message(&message("m1", "s1", "user", "hi"))
+            .unwrap();
+        db.insert_note(&note("n1", "a note")).unwrap();
+        let edge = EdgeRow {
+            id: "e1".to_string(),
+            src_id: "m1".to_string(),
+            rel: "informs".to_string(),
+            dst_id: "n1".to_string(),
+            scope: "personal".to_string(),
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            created_at: 1_700_000_000_000,
+        };
+        assert!(db.insert_edge(&edge).unwrap());
+        assert!(!db.insert_edge(&edge).unwrap());
+
+        let (s, messages, tool_calls, edges) = db.get_session_with_data("s1").unwrap().unwrap();
+        assert_eq!(s.id, "s1");
+        assert_eq!(messages.len(), 1);
+        assert!(tool_calls.is_empty());
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].rel, "informs");
+
+        assert_eq!(db.get_edges_for_src("m1").unwrap().len(), 1);
+        assert!(db.get_edges_for_src("nothing").unwrap().is_empty());
+    }
+
+    #[test]
+    fn readonly_sql_reads_and_rejects_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        {
+            let db = Db::open(&path).unwrap();
+            db.insert_note(&note("n1", "hello")).unwrap();
+        }
+
+        let (columns, rows) = Db::run_readonly_sql(&path, "SELECT count(*) FROM notes").unwrap();
+        assert_eq!(columns.len(), 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], json!(1));
+
+        let (columns, rows) =
+            Db::run_readonly_sql(&path, "SELECT id, repo_slug FROM notes").unwrap();
+        assert_eq!(columns, vec!["id".to_string(), "repo_slug".to_string()]);
+        assert_eq!(rows[0][0], json!("n1"));
+        assert_eq!(rows[0][1], Value::Null);
+
+        let err = Db::run_readonly_sql(
+            &path,
+            "INSERT INTO notes (id, content, author_id, machine_id, created_at) \
+             VALUES ('n2', 'x', 'a', 'm', 0)",
+        )
+        .unwrap_err();
+        let message = err.to_string().to_lowercase();
+        assert!(
+            message.contains("read-only") || message.contains("readonly"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn open_read_only_refuses_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        {
+            let db = Db::open(&path).unwrap();
+            db.insert_note(&note("n1", "hello")).unwrap();
+        }
+        let db = Db::open_read_only(&path).unwrap();
+        let err = db
+            .conn()
+            .execute(
+                "INSERT INTO notes (id, content, author_id, machine_id, created_at) \
+                 VALUES ('n2', 'x', 'a', 'm', 0)",
+                [],
+            )
+            .unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("readonly"));
+    }
+
+    #[test]
+    fn ingest_cursor_roundtrip() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(db.get_ingest_cursor("/tmp/a.jsonl").unwrap().is_none());
+
+        let mut cursor = IngestCursor {
+            file_path: "/tmp/a.jsonl".to_string(),
+            harness: "pi".to_string(),
+            byte_offset: 10,
+            file_size: 100,
+            mtime_ns: 5,
+        };
+        db.upsert_ingest_cursor(&cursor).unwrap();
+        cursor.byte_offset = 42;
+        db.upsert_ingest_cursor(&cursor).unwrap();
+
+        let got = db.get_ingest_cursor("/tmp/a.jsonl").unwrap().unwrap();
+        assert_eq!(got.byte_offset, 42);
+        assert_eq!(got.harness, "pi");
+    }
+
+    #[test]
+    fn push_and_pull_cursor_roundtrip() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(db
+            .get_push_cursor("personal", "messages")
+            .unwrap()
+            .is_none());
+
+        let mut push = PushCursor {
+            remote_name: "personal".to_string(),
+            table_name: "messages".to_string(),
+            last_rowid: 5,
+            last_seq: 0,
+            updated_at: 1,
+        };
+        db.upsert_push_cursor(&push).unwrap();
+        push.last_rowid = 9;
+        push.updated_at = 2;
+        db.upsert_push_cursor(&push).unwrap();
+        let got = db.get_push_cursor("personal", "messages").unwrap().unwrap();
+        assert_eq!(got.last_rowid, 9);
+        assert_eq!(got.updated_at, 2);
+
+        let mut pull = PullCursor {
+            remote_name: "personal".to_string(),
+            prefix: "segments/".to_string(),
+            last_segment_key: "a".to_string(),
+            updated_at: 1,
+        };
+        db.upsert_pull_cursor(&pull).unwrap();
+        pull.last_segment_key = "b".to_string();
+        db.upsert_pull_cursor(&pull).unwrap();
+        let got = db
+            .get_pull_cursor("personal", "segments/")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.last_segment_key, "b");
+    }
+
+    #[test]
+    fn fetch_new_respects_machine_and_repo_filters() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_session(&session("s1", 100)).unwrap();
+        let mut foreign = session("s2", 200);
+        foreign.machine_id = "m2".to_string();
+        foreign.repo_slug = Some("github.com/other/repo".to_string());
+        db.insert_session(&foreign).unwrap();
+
+        let mine = db.fetch_new_sessions(0, "m1", None).unwrap();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].1.id, "s1");
+        assert!(mine[0].0 > 0);
+
+        let after = mine[0].0;
+        assert!(db.fetch_new_sessions(after, "m1", None).unwrap().is_empty());
+
+        let filtered = db
+            .fetch_new_sessions(0, "m1", Some("github.com/acme/tape"))
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert!(db
+            .fetch_new_sessions(0, "m1", Some("nothing-here"))
+            .unwrap()
+            .is_empty());
+
+        db.insert_message(&message("m1", "s1", "user", "hello"))
+            .unwrap();
+        let messages = db.fetch_new_messages(0, "m1", None).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].1.id, "m1");
+        assert_eq!(messages[0].1.content, "hello");
+
+        db.insert_tool_call(&tool_call("t1", "s1", "m1", "bash"))
+            .unwrap();
+        let calls = db.fetch_new_tool_calls(0, "m1", None).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1.name, "bash");
+        assert_eq!(calls[0].1.args, json!({"cmd": "ls"}));
+
+        db.insert_note(&note("n1", "a note")).unwrap();
+        let notes = db.fetch_new_notes(0, "m1", Some("personal")).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(db
+            .fetch_new_notes(0, "m1", Some("team"))
+            .unwrap()
+            .is_empty());
+
+        let edge = EdgeRow {
+            id: "e1".to_string(),
+            src_id: "m1".to_string(),
+            rel: "informs".to_string(),
+            dst_id: "n1".to_string(),
+            scope: "personal".to_string(),
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            created_at: 1,
+        };
+        db.insert_edge(&edge).unwrap();
+        let edges = db.fetch_new_edges(0, "m1", None).unwrap();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].1.rel, "informs");
+    }
+
+    #[test]
+    fn find_session_by_native_id_works() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_session(&session("s1", 100)).unwrap();
+        let found = db
+            .find_session_by_native_id("pi", "native-s1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.id, "s1");
+        assert!(db
+            .find_session_by_native_id("claude-code", "native-s1")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn uuid_helpers_are_stable() {
+        let a = new_uuid_v7();
+        let b = new_uuid_v7();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 36);
+
+        let one = deterministic_session_id("pi", "abc");
+        let two = deterministic_session_id("pi", "abc");
+        let other = deterministic_session_id("pi", "abd");
+        assert_eq!(one, two);
+        assert_ne!(one, other);
+        assert!(Uuid::parse_str(&one).is_ok());
+    }
+
+    #[test]
+    fn fts_query_sanitizer_output() {
+        assert_eq!(
+            sanitize_fts_query("hello, world!").as_deref(),
+            Some("\"hello\" \"world\"*")
+        );
+        assert_eq!(
+            sanitize_fts_query("foo OR bar").as_deref(),
+            Some("\"foo\" OR \"bar\"*")
+        );
+        assert_eq!(sanitize_fts_query("!!!"), None);
+        assert_eq!(sanitize_fts_query("   "), None);
+        assert_eq!(
+            sanitize_fts_query("\"unterminated").as_deref(),
+            Some("\"unterminated\"*")
+        );
+        assert_eq!(sanitize_fts_query("OR"), None);
+        assert_eq!(sanitize_fts_query("_ _ real").as_deref(), Some("\"real\"*"));
+    }
+}

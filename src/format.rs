@@ -1,0 +1,585 @@
+//! Output formatting helpers.
+//!
+//! Two output modes: pretty (token-efficient text / TSV) and `--json` (the
+//! serde representation of the `db` row structs, kept stable for scripts).
+//!
+//! Human output is deliberately compact: search hits are TSV (one hit per
+//! line, tab-separated) and rule listings are one line per rule so an agent can
+//! paste `tape context` straight into a prompt.
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::Result;
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::context::ContextReport;
+use crate::db::{EdgeRow, NoteRow, SearchHit, SessionRow, KIND_MESSAGE, KIND_NOTE, KIND_TOOL_CALL};
+
+/// Edge relation for a glob a rule applies to.
+pub const REL_APPLIES_TO_GLOB: &str = "applies_to_glob";
+/// Edge relation for a tool a rule applies to.
+pub const REL_APPLIES_TO_TOOL: &str = "applies_to_tool";
+/// Edge relation linking a session to a git commit.
+pub const REL_LINKED_COMMIT: &str = "linked_commit";
+
+/// Pretty JSON (two-space indent, trailing newline added by the caller).
+pub fn to_json<T: Serialize + ?Sized>(value: &T) -> Result<String> {
+    Ok(serde_json::to_string_pretty(value)?)
+}
+
+/// Compact single-line JSON, for JSONL.
+pub fn to_json_line<T: Serialize + ?Sized>(value: &T) -> Result<String> {
+    Ok(serde_json::to_string(value)?)
+}
+
+/// Format epoch milliseconds as RFC 3339 UTC (`2024-01-01T00:00:00Z`).
+pub fn format_timestamp(ms: i64) -> String {
+    match DateTime::<Utc>::from_timestamp_millis(ms) {
+        Some(dt) => dt.to_rfc3339_opts(SecondsFormat::Secs, true),
+        None => format!("{ms}ms"),
+    }
+}
+
+/// Format epoch milliseconds as `YYYY-MM-DD HH:MM` for tables.
+pub fn format_timestamp_short(ms: i64) -> String {
+    match DateTime::<Utc>::from_timestamp_millis(ms) {
+        Some(dt) => dt.format("%Y-%m-%d %H:%M").to_string(),
+        None => format!("{ms}ms"),
+    }
+}
+
+/// First `n` characters of an id (ids are UUIDs, so byte slicing is safe, but
+/// do it on chars anyway).
+pub fn short_id(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+/// Collapse whitespace to single spaces and truncate on a char boundary.
+pub fn one_line(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate(&collapsed, max_chars)
+}
+
+/// Truncate to `max_chars`, appending `...` when cut.
+pub fn truncate(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+    out.push_str("...");
+    out
+}
+
+/// Render search hits as compact TSV, one hit per line.
+///
+/// Columns: `id`, `kind`, `root_session`, `role`, `repo`, `author`, `snippet`.
+/// Tabs separate columns so `tape search ... | cut -f1` / `awk -F'\t'` work.
+pub fn render_search_hits(hits: &[SearchHit]) -> String {
+    if hits.is_empty() {
+        return "no results".to_string();
+    }
+    let mut lines = Vec::with_capacity(hits.len());
+    for hit in hits {
+        let kind = match hit.kind.as_str() {
+            KIND_MESSAGE => "message",
+            KIND_TOOL_CALL => "tool",
+            KIND_NOTE => "note",
+            other => other,
+        };
+        let root = hit
+            .root_session_id
+            .as_deref()
+            .map(short_id)
+            .unwrap_or_else(|| "-".to_string());
+        lines.push(format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            short_id(&hit.id),
+            kind,
+            root,
+            hit.role_or_name,
+            hit.repo_slug.as_deref().unwrap_or("-"),
+            hit.author_id,
+            one_line(&hit.snippet, 200),
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Render sessions as an aligned table.
+pub fn render_sessions(sessions: &[SessionRow]) -> String {
+    if sessions.is_empty() {
+        return "no sessions".to_string();
+    }
+    let headers = vec![
+        "WHEN".to_string(),
+        "HARNESS".to_string(),
+        "AUTHOR".to_string(),
+        "REPO".to_string(),
+        "BRANCH".to_string(),
+        "ID".to_string(),
+    ];
+    let rows: Vec<Vec<String>> = sessions
+        .iter()
+        .map(|session| {
+            vec![
+                format_timestamp_short(session.started_at),
+                session.harness.clone(),
+                session.author_id.clone(),
+                session.repo_slug.clone().unwrap_or_else(|| "-".to_string()),
+                session
+                    .git_branch
+                    .clone()
+                    .unwrap_or_else(|| "-".to_string()),
+                short_id(&session.id),
+            ]
+        })
+        .collect();
+    render_table(&headers, &rows)
+}
+
+/// Render arbitrary rows (used by `tape list`, `tape sql`, ...).
+pub fn render_table(headers: &[String], rows: &[Vec<String>]) -> String {
+    if headers.is_empty() {
+        return String::new();
+    }
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    let mut body: Vec<Vec<String>> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let cells: Vec<String> = row.iter().map(|cell| one_line(cell, 60)).collect();
+        for (idx, cell) in cells.iter().enumerate() {
+            if idx < widths.len() {
+                widths[idx] = widths[idx].max(cell.chars().count());
+            }
+        }
+        body.push(cells);
+    }
+
+    let mut out = String::new();
+    out.push_str(&render_cells(headers, &widths));
+    out.push('\n');
+    for row in &body {
+        out.push_str(&render_cells(row, &widths));
+        out.push('\n');
+    }
+    out.trim_end().to_string()
+}
+
+/// Render a `tape sql` result table (JSON values converted for display).
+pub fn render_sql_table(headers: &[String], rows: &[Vec<Value>]) -> String {
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| row.iter().map(display_value).collect())
+        .collect();
+    render_table(headers, &rows)
+}
+
+fn display_value(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".to_string(),
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trees, rules and notes
+// ---------------------------------------------------------------------------
+
+/// Render sessions as an indented parent -> child tree.
+///
+/// Roots keep the input order; every child is nested under its parent with a
+/// `  |- [agent_name]` marker plus the `parent_tool_call_id` that spawned it.
+/// Rows whose parent is not in `sessions` render as roots so nothing is lost
+/// when `--limit` cuts the tree off.
+pub fn render_session_tree(sessions: &[SessionRow]) -> String {
+    if sessions.is_empty() {
+        return "no sessions".to_string();
+    }
+    let ids: HashSet<&str> = sessions.iter().map(|session| session.id.as_str()).collect();
+    let mut children: HashMap<&str, Vec<&SessionRow>> = HashMap::new();
+    for session in sessions {
+        if let Some(parent) = session.parent_session_id.as_deref() {
+            if ids.contains(parent) {
+                children.entry(parent).or_default().push(session);
+            }
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for session in sessions {
+        let parent_present = session
+            .parent_session_id
+            .as_deref()
+            .is_some_and(|parent| ids.contains(parent));
+        if !parent_present {
+            push_tree_line(session, 0, &children, &mut seen, &mut out);
+        }
+    }
+    for session in sessions {
+        if !seen.contains(session.id.as_str()) {
+            push_tree_line(session, 0, &children, &mut seen, &mut out);
+        }
+    }
+    out.join("\n")
+}
+
+fn push_tree_line<'a>(
+    session: &'a SessionRow,
+    depth: usize,
+    children: &HashMap<&'a str, Vec<&'a SessionRow>>,
+    seen: &mut HashSet<&'a str>,
+    out: &mut Vec<String>,
+) {
+    if !seen.insert(session.id.as_str()) {
+        return;
+    }
+    let indent = "  ".repeat(depth);
+    let line = if depth == 0 {
+        format!(
+            "{indent}{}  {}  {}  {}  {}  {}",
+            format_timestamp_short(session.started_at),
+            session.harness,
+            session.author_id,
+            session.repo_slug.as_deref().unwrap_or("-"),
+            session.git_branch.as_deref().unwrap_or("-"),
+            short_id(&session.id),
+        )
+    } else {
+        let agent = session.agent_name.as_deref().unwrap_or("subagent");
+        let via = session
+            .parent_tool_call_id
+            .as_deref()
+            .map(short_id)
+            .unwrap_or_else(|| "-".to_string());
+        format!(
+            "{indent}|- [{agent}] {}  {}  {}  via {via}",
+            short_id(&session.id),
+            session.harness,
+            session.author_id,
+        )
+    };
+    out.push(line);
+    if let Some(kids) = children.get(session.id.as_str()) {
+        for kid in kids {
+            push_tree_line(kid, depth + 1, children, seen, out);
+        }
+    }
+}
+
+/// Render the matched rules of a [`ContextReport`], one line per rule.
+///
+/// Format: `[scope] (short-id) [glob: ...] [tool: ...] [by author] content`.
+/// Ids are truncated here because these lines go into agent prompts; use
+/// [`render_notes`] when you need copy-pasteable full ids.
+/// Returns an empty string when nothing matched.
+pub fn render_context_rules(report: &ContextReport) -> String {
+    report
+        .rules
+        .iter()
+        .map(|rule| {
+            rule_line(
+                &rule.note.scope,
+                &short_id(&rule.note.id),
+                None,
+                &rule.note.author_id,
+                &rule.note.content,
+                &rule.globs,
+                &rule.tools,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Render active notes plus their `applies_to_*` edges, one line per note.
+///
+/// Full ids are printed so the output can be piped straight into
+/// `supersede` / `unpin` / `promote`.
+pub fn render_notes(notes: &[NoteRow], edges_by_note: &HashMap<String, Vec<EdgeRow>>) -> String {
+    if notes.is_empty() {
+        return "no notes".to_string();
+    }
+    notes
+        .iter()
+        .map(|note| {
+            let empty: Vec<EdgeRow> = Vec::new();
+            let edges = edges_by_note.get(&note.id).unwrap_or(&empty);
+            let globs = edge_targets(edges, REL_APPLIES_TO_GLOB);
+            let tools = edge_targets(edges, REL_APPLIES_TO_TOOL);
+            rule_line(
+                &note.scope,
+                &note.id,
+                Some(note.repo_slug.as_deref().unwrap_or("global")),
+                &note.author_id,
+                &note.content,
+                &globs,
+                &tools,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn edge_targets(edges: &[EdgeRow], rel: &str) -> Vec<String> {
+    edges
+        .iter()
+        .filter(|edge| edge.rel == rel)
+        .map(|edge| edge.dst_id.clone())
+        .collect()
+}
+
+/// One rule line. `id` is rendered verbatim: callers decide whether to pass a
+/// short id (prompt context) or the full id (`tape notes`).
+fn rule_line(
+    scope: &str,
+    id: &str,
+    repo_slug: Option<&str>,
+    author: &str,
+    content: &str,
+    globs: &[String],
+    tools: &[String],
+) -> String {
+    let mut line = format!("[{scope}] ({id})");
+    if let Some(repo_slug) = repo_slug {
+        line.push_str(&format!(" [{repo_slug}]"));
+    }
+    if !globs.is_empty() {
+        line.push_str(&format!(" [glob: {}]", globs.join(", ")));
+    }
+    if !tools.is_empty() {
+        line.push_str(&format!(" [tool: {}]", tools.join(", ")));
+    }
+    if content.is_empty() {
+        line.push_str(" [tombstone]");
+    } else {
+        line.push_str(&format!(" [by {author}] {}", one_line(content, 300)));
+    }
+    line
+}
+
+fn render_cells(cells: &[String], widths: &[usize]) -> String {
+    cells
+        .iter()
+        .enumerate()
+        .map(|(idx, cell)| format!("{:<width$}", cell, width = widths[idx]))
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamps_render_in_utc() {
+        assert_eq!(format_timestamp(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_timestamp_short(0), "1970-01-01 00:00");
+    }
+
+    #[test]
+    fn truncation_is_char_safe() {
+        assert_eq!(truncate("hello", 10), "hello");
+        assert_eq!(truncate("hello world", 8), "hello...");
+        assert_eq!(one_line("a\n  b\tc", 50), "a b c");
+    }
+
+    #[test]
+    fn table_renderer_aligns_columns() {
+        let headers = vec!["id".to_string(), "value".to_string()];
+        let rows = vec![
+            vec!["1".to_string(), "one".to_string()],
+            vec!["22".to_string(), "NULL".to_string()],
+        ];
+        let rendered = render_table(&headers, &rows);
+        assert!(rendered.contains("id"));
+        assert!(rendered.contains("NULL"));
+        assert_eq!(rendered.lines().count(), 3);
+    }
+
+    #[test]
+    fn sql_values_display_nicely() {
+        let headers = vec!["id".to_string()];
+        let rows = vec![vec![Value::from(1)], vec![Value::Null]];
+        let rendered = render_sql_table(&headers, &rows);
+        assert!(rendered.contains("NULL"));
+        assert!(rendered.contains('1'));
+    }
+
+    fn hit(kind: &str, id: &str, root: Option<&str>) -> SearchHit {
+        SearchHit {
+            kind: kind.to_string(),
+            id: id.to_string(),
+            session_id: Some("sess-1".to_string()),
+            root_session_id: root.map(|value| value.to_string()),
+            repo_slug: Some("github.com/acme/tape".to_string()),
+            author_id: "alice".to_string(),
+            role_or_name: "user".to_string(),
+            timestamp: 0,
+            snippet: "the [deploy] step".to_string(),
+        }
+    }
+
+    #[test]
+    fn search_hits_render_as_tsv_with_root_session() {
+        let hits = vec![
+            hit(KIND_MESSAGE, "11111111-aaaa", Some("root-session-id")),
+            hit(KIND_NOTE, "22222222-bbbb", None),
+        ];
+        let rendered = render_search_hits(&hits);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 2);
+
+        let cols: Vec<&str> = lines[0].split('\t').collect();
+        assert_eq!(cols.len(), 7);
+        assert_eq!(cols[0], "11111111");
+        assert_eq!(cols[1], "message");
+        assert_eq!(cols[2], "root-ses");
+        assert_eq!(cols[3], "user");
+        assert_eq!(cols[4], "github.com/acme/tape");
+        assert_eq!(cols[5], "alice");
+        assert_eq!(cols[6], "the [deploy] step");
+
+        let note_cols: Vec<&str> = lines[1].split('\t').collect();
+        assert_eq!(note_cols[1], "note");
+        assert_eq!(note_cols[2], "-");
+        assert_eq!(render_search_hits(&[]), "no results");
+    }
+
+    fn session(id: &str, parent: Option<&str>, agent: Option<&str>, when: i64) -> SessionRow {
+        SessionRow {
+            id: id.to_string(),
+            parent_session_id: parent.map(|value| value.to_string()),
+            root_session_id: parent.map(|_| "root-0001".to_string()),
+            parent_tool_call_id: parent.map(|_| "tc-remote-1".to_string()),
+            agent_name: agent.map(|value| value.to_string()),
+            harness: "pi".to_string(),
+            native_id: None,
+            repo_slug: Some("github.com/acme/tape".to_string()),
+            project_path: "/tmp/tape".to_string(),
+            git_branch: Some("main".to_string()),
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            started_at: when,
+            meta: None,
+        }
+    }
+
+    #[test]
+    fn session_tree_indents_parent_then_children() {
+        let sessions = vec![
+            session("root-0001", None, None, 1_700_000_000_000),
+            session(
+                "child-001",
+                Some("root-0001"),
+                Some("scout"),
+                1_700_000_001_000,
+            ),
+            session("grand-001", Some("child-001"), None, 1_700_000_002_000),
+            session("orphan-01", Some("missing-1"), None, 1_700_000_003_000),
+        ];
+        let rendered = render_session_tree(&sessions);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 4);
+
+        assert!(lines[0].starts_with("2023-11-14"));
+        assert!(!lines[0].contains("|-"));
+        assert!(lines[0].contains("github.com/acme/tape"));
+
+        assert!(lines[1].starts_with("  |- [scout] child-00"));
+        assert!(lines[1].contains("via tc-remot"));
+
+        assert!(lines[2].starts_with("    |- [subagent] grand-00"));
+
+        let orphan = lines[3];
+        assert!(!orphan.contains("|-"));
+        assert!(orphan.contains("orphan-0"));
+        assert_eq!(render_session_tree(&[]), "no sessions");
+    }
+
+    fn note(id: &str, scope: &str, repo: Option<&str>, content: &str) -> NoteRow {
+        NoteRow {
+            id: id.to_string(),
+            content: content.to_string(),
+            scope: scope.to_string(),
+            repo_slug: repo.map(|value| value.to_string()),
+            source_msg_id: None,
+            supersedes_id: None,
+            is_tombstone: false,
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            created_at: 1_700_000_000_000,
+        }
+    }
+
+    fn edge(src: &str, rel: &str, dst: &str) -> EdgeRow {
+        EdgeRow {
+            id: "e1".to_string(),
+            src_id: src.to_string(),
+            rel: rel.to_string(),
+            dst_id: dst.to_string(),
+            scope: "personal".to_string(),
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            created_at: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn context_rules_render_scope_tags_and_content() {
+        let report = ContextReport {
+            repo_slug: Some("github.com/acme/tape".to_string()),
+            files: vec!["src/lib.rs".to_string()],
+            rules: vec![crate::context::MatchedRule {
+                note: note("abcdef0123", "team", None, "run cargo fmt before commit"),
+                matched_globs: vec!["src/**/*.rs".to_string()],
+                matched_tools: Vec::new(),
+                globs: vec!["src/**/*.rs".to_string()],
+                tools: vec!["bash".to_string()],
+            }],
+            sessions: Vec::new(),
+            hits: Vec::new(),
+            text: String::new(),
+        };
+        let rendered = render_context_rules(&report);
+        assert_eq!(
+            rendered,
+            "[team] (abcdef01) [glob: src/**/*.rs] [tool: bash] [by alice] run cargo fmt before commit"
+        );
+
+        let empty = ContextReport::default();
+        assert!(render_context_rules(&empty).is_empty());
+    }
+
+    #[test]
+    fn notes_render_edges() {
+        let notes = vec![
+            note(
+                "note-a",
+                "personal",
+                Some("github.com/acme/tape"),
+                "use pnpm",
+            ),
+            note("note-b", "team", None, "never force push"),
+        ];
+        let mut edges: HashMap<String, Vec<EdgeRow>> = HashMap::new();
+        edges.insert(
+            "note-a".to_string(),
+            vec![
+                edge("note-a", REL_APPLIES_TO_GLOB, "pnpm-lock.yaml"),
+                edge("note-a", REL_APPLIES_TO_TOOL, "bash"),
+            ],
+        );
+        let rendered = render_notes(&notes, &edges);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("[personal] (note-a) [github.com/acme/tape]"));
+        assert!(lines[0].contains("[glob: pnpm-lock.yaml]"));
+        assert!(lines[0].contains("[tool: bash]"));
+        assert!(lines[0].ends_with("use pnpm"));
+        assert!(lines[1].starts_with("[team] (note-b) [global]"));
+        assert_eq!(render_notes(&[], &edges), "no notes");
+    }
+}

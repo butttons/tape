@@ -1,0 +1,692 @@
+//! Context assembly for `tape context` / agent prompts.
+//!
+//! The context engine answers one question: "what should an agent working in
+//! this repo (or on this diff) know?" It combines:
+//!   * active notes (rules), filtered through their `applies_to_glob` /
+//!     `applies_to_tool` edges,
+//!   * an optional session transcript or FTS query,
+//!   * recent sessions for the repo.
+//!
+//! Rule matching (see [`resolve_context`]):
+//!   * a note with no edges is repo-wide (or global) and always matches,
+//!   * with `files` supplied, glob-scoped notes must match at least one file,
+//!   * with `tools` supplied, tool-scoped notes must match at least one tool,
+//!   * with neither supplied, every note is shown with its tags so the agent
+//!     knows which rules exist.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use globset::{GlobBuilder, GlobMatcher};
+use serde::{Deserialize, Serialize};
+
+use crate::config::detect_repo_info;
+use crate::db::{Db, ListSessionsFilter, NoteRow, SearchFilter, SearchHit, SessionRow, KIND_NOTE};
+use crate::format::{self, REL_APPLIES_TO_GLOB, REL_APPLIES_TO_TOOL};
+
+/// What to include in the generated context block.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextOptions {
+    /// Restrict to one repository (full slug or trailing segment).
+    pub repo: Option<String>,
+    /// Focus on one session id (full id; prefix is resolved by `get_by_id`).
+    pub session_id: Option<String>,
+    /// Free-text focus query (FTS).
+    pub query: Option<String>,
+    pub limit: usize,
+    pub include_tools: bool,
+    /// Directory used to auto-detect the repo and to turn absolute file paths
+    /// into repo-relative ones. The CLI defaults this to the process cwd.
+    pub cwd: Option<PathBuf>,
+    /// Changed files (repo-relative or absolute). Filters glob-scoped rules.
+    pub files: Vec<String>,
+    /// Tools available for this turn. Filters tool-scoped rules.
+    pub tools: Vec<String>,
+}
+
+/// One active note plus the edges that made it match.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatchedRule {
+    pub note: NoteRow,
+    /// Glob patterns of this note that matched at least one requested file.
+    pub matched_globs: Vec<String>,
+    /// Tool edge patterns that matched at least one requested tool.
+    pub matched_tools: Vec<String>,
+    /// Every `applies_to_glob` target on the note.
+    pub globs: Vec<String>,
+    /// Every `applies_to_tool` target on the note.
+    pub tools: Vec<String>,
+}
+
+/// Everything `tape context` knows, plus the rendered prompt block.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ContextReport {
+    pub repo_slug: Option<String>,
+    /// Normalized (repo-relative) file paths the rules were matched against.
+    pub files: Vec<String>,
+    pub rules: Vec<MatchedRule>,
+    pub sessions: Vec<SessionRow>,
+    pub hits: Vec<SearchHit>,
+    /// The rendered text block ([`build`] returns exactly this).
+    pub text: String,
+}
+
+/// Build a plain-text context block.
+///
+/// Precedence: `session_id` > `query` > recent sessions. Matching active notes
+/// for the resolved repo are always appended.
+pub fn build(db: &Db, opts: &ContextOptions) -> Result<String> {
+    Ok(resolve_context(db, opts)?.text)
+}
+
+/// Resolve rules, sessions and search hits for `opts`.
+pub fn resolve_context(db: &Db, opts: &ContextOptions) -> Result<ContextReport> {
+    let limit = if opts.limit == 0 { 20 } else { opts.limit };
+    let repo_slug = resolve_repo(opts);
+    let files = normalize_files(&opts.files, opts.cwd.as_deref());
+
+    let mut report = ContextReport {
+        repo_slug: repo_slug.clone(),
+        files: files.clone(),
+        ..Default::default()
+    };
+    let mut blocks: Vec<String> = Vec::new();
+
+    if let Some(session_id) = opts.session_id.as_deref() {
+        let mut block = String::new();
+        match db.get_by_id(session_id, 0)? {
+            Some(result) => {
+                if let Some(session) = result.session.as_ref() {
+                    block.push_str(&format!(
+                        "# session {} ({}, {})\n",
+                        format::short_id(&session.id),
+                        session.harness,
+                        session.repo_slug.as_deref().unwrap_or("no repo")
+                    ));
+                    report.sessions.push(session.clone());
+                }
+                for message in &result.around {
+                    block.push_str(&format!(
+                        "\n[{}] {}: {}\n",
+                        format::format_timestamp(message.timestamp),
+                        message.role,
+                        message.content
+                    ));
+                }
+                if opts.include_tools && !result.tool_calls.is_empty() {
+                    block.push_str("\n## tool calls\n");
+                    for call in &result.tool_calls {
+                        block.push_str(&format!(
+                            "- {} ({}) {}\n",
+                            call.name,
+                            format::short_id(&call.id),
+                            call.output
+                                .as_deref()
+                                .map(|output| format::one_line(output, 200))
+                                .unwrap_or_else(|| "(no output)".to_string())
+                        ));
+                    }
+                }
+            }
+            None => block.push_str(&format!("no session matching {session_id}\n")),
+        }
+        blocks.push(block);
+    } else if let Some(query) = opts.query.as_deref() {
+        let hits = db.search(&SearchFilter {
+            query: query.to_string(),
+            include_tools: opts.include_tools,
+            repo: repo_slug.clone(),
+            author: None,
+            limit: Some(limit),
+        })?;
+        let mut block = String::new();
+        if hits.is_empty() {
+            block.push_str(&format!("no matches for {query}\n"));
+        } else {
+            block.push_str(&format!("# matches for {query}\n"));
+        }
+        for hit in &hits {
+            let marker = if hit.kind == KIND_NOTE { "note" } else { "msg" };
+            block.push_str(&format!(
+                "\n[{marker} {}] {}: {}\n",
+                format::short_id(&hit.id),
+                hit.role_or_name,
+                format::one_line(&hit.snippet, 300)
+            ));
+        }
+        report.hits = hits;
+        blocks.push(block);
+    } else {
+        let sessions = db.list_sessions(&ListSessionsFilter {
+            repo: repo_slug.clone(),
+            limit: Some(limit),
+            ..Default::default()
+        })?;
+        blocks.push(format::render_sessions(&sessions));
+        report.sessions = sessions;
+    }
+
+    report.rules = match_rules(db, repo_slug.as_deref(), &files, &opts.tools)?;
+    if !report.rules.is_empty() {
+        let mut block = String::from("## rules (active notes)\n");
+        block.push_str(&format::render_context_rules(&report));
+        blocks.push(block);
+    }
+
+    if !files.is_empty() {
+        blocks.insert(
+            0,
+            format!(
+                "# context: {} changed file(s), repo {}",
+                files.len(),
+                repo_slug.as_deref().unwrap_or("-")
+            ),
+        );
+    }
+
+    report.text = blocks
+        .into_iter()
+        .filter(|block| !block.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+        .trim_end()
+        .to_string();
+
+    Ok(report)
+}
+
+/// Pick the repo slug: explicit `--repo` wins, otherwise detect from `cwd`.
+fn resolve_repo(opts: &ContextOptions) -> Option<String> {
+    if let Some(repo) = opts.repo.as_deref() {
+        let trimmed = repo.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    opts.cwd.as_deref().and_then(|cwd| detect_repo_info(cwd).0)
+}
+
+/// Make requested file paths match repo-relative globs.
+///
+/// Strips a `cwd` prefix (plain and canonicalized forms), then any leading
+/// `./` or `/`, so `tape context --files $(git diff --name-only)` and an
+/// absolute path from an editor both match `src/**/*.rs`.
+fn normalize_files(files: &[String], cwd: Option<&Path>) -> Vec<String> {
+    let mut bases: Vec<PathBuf> = Vec::new();
+    if let Some(cwd) = cwd {
+        bases.push(cwd.to_path_buf());
+        if let Ok(canonical) = cwd.canonicalize() {
+            if canonical != cwd {
+                bases.push(canonical);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(files.len());
+    for raw in files {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let mut path = raw.replace('\\', "/");
+        for base in &bases {
+            if let Ok(stripped) = Path::new(&path).strip_prefix(base) {
+                path = stripped.to_string_lossy().replace('\\', "/");
+                break;
+            }
+        }
+        while let Some(rest) = path.strip_prefix("./") {
+            path = rest.to_string();
+        }
+        let path = path.trim_start_matches('/').to_string();
+        if !path.is_empty() && !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn match_rules(
+    db: &Db,
+    repo_slug: Option<&str>,
+    files: &[String],
+    tools: &[String],
+) -> Result<Vec<MatchedRule>> {
+    let notes = db.list_active_notes(repo_slug)?;
+    let mut matched = Vec::new();
+
+    for note in notes {
+        let edges = db.get_edges_for_src(&note.id)?;
+        let globs = edge_targets(&edges, REL_APPLIES_TO_GLOB);
+        let note_tools = edge_targets(&edges, REL_APPLIES_TO_TOOL);
+
+        // A note with no edges is repo-wide (or global) and always applies.
+        if globs.is_empty() && note_tools.is_empty() {
+            matched.push(MatchedRule {
+                note,
+                matched_globs: Vec::new(),
+                matched_tools: Vec::new(),
+                globs,
+                tools: note_tools,
+            });
+            continue;
+        }
+
+        let matched_globs = if globs.is_empty() || files.is_empty() {
+            Vec::new()
+        } else {
+            matched_glob_patterns(&globs, files)
+        };
+        let matched_tools = if note_tools.is_empty() || tools.is_empty() {
+            Vec::new()
+        } else {
+            note_tools
+                .iter()
+                .filter(|pattern| tools.iter().any(|tool| glob_matches(pattern, tool)))
+                .cloned()
+                .collect()
+        };
+
+        let glob_ok = globs.is_empty() || files.is_empty() || !matched_globs.is_empty();
+        let tool_ok = note_tools.is_empty() || tools.is_empty() || !matched_tools.is_empty();
+        if glob_ok && tool_ok {
+            matched.push(MatchedRule {
+                note,
+                matched_globs,
+                matched_tools,
+                globs,
+                tools: note_tools,
+            });
+        }
+    }
+
+    Ok(matched)
+}
+
+fn matched_glob_patterns(globs: &[String], files: &[String]) -> Vec<String> {
+    globs
+        .iter()
+        .filter(|pattern| {
+            let matchers = glob_matchers(pattern);
+            files
+                .iter()
+                .any(|file| matchers.iter().any(|matcher| matcher.is_match(file)))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Matchers for one glob pattern.
+///
+/// `literal_separator(false)` makes `*` cross `/` (gitignore-ish, forgiving);
+/// patterns without a `/` also get a `**/<pattern>` variant so `wrangler.toml`
+/// matches `apps/api/wrangler.toml`.
+fn glob_matchers(pattern: &str) -> Vec<GlobMatcher> {
+    let mut patterns = vec![pattern.to_string()];
+    if !pattern.contains('/') {
+        patterns.push(format!("**/{pattern}"));
+    }
+    patterns
+        .iter()
+        .filter_map(|pattern| {
+            GlobBuilder::new(pattern)
+                .literal_separator(false)
+                .build()
+                .ok()
+                .map(|glob| glob.compile_matcher())
+        })
+        .collect()
+}
+
+fn glob_matches(pattern: &str, value: &str) -> bool {
+    pattern == value
+        || glob_matchers(pattern)
+            .iter()
+            .any(|matcher| matcher.is_match(value))
+}
+
+fn edge_targets(edges: &[crate::db::EdgeRow], rel: &str) -> Vec<String> {
+    edges
+        .iter()
+        .filter(|edge| edge.rel == rel)
+        .map(|edge| edge.dst_id.clone())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{EdgeRow, MessageRow, NoteRow, SessionRow};
+
+    const REPO: &str = "github.com/acme/tape";
+
+    fn make_note(db: &Db, id: &str, content: &str, scope: &str, repo: Option<&str>) {
+        db.insert_note(&NoteRow {
+            id: id.to_string(),
+            content: content.to_string(),
+            scope: scope.to_string(),
+            repo_slug: repo.map(|value| value.to_string()),
+            source_msg_id: None,
+            supersedes_id: None,
+            is_tombstone: false,
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            created_at: 1_700_000_000_200,
+        })
+        .unwrap();
+    }
+
+    fn make_edge(db: &Db, src: &str, rel: &str, dst: &str) {
+        db.insert_edge(&EdgeRow {
+            id: format!("{src}:{rel}:{dst}"),
+            src_id: src.to_string(),
+            rel: rel.to_string(),
+            dst_id: dst.to_string(),
+            scope: "personal".to_string(),
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            created_at: 1_700_000_000_300,
+        })
+        .unwrap();
+    }
+
+    fn seed(db: &Db) {
+        db.insert_session(&SessionRow {
+            id: "s1".to_string(),
+            parent_session_id: None,
+            root_session_id: None,
+            parent_tool_call_id: None,
+            agent_name: None,
+            harness: "pi".to_string(),
+            native_id: None,
+            repo_slug: Some(REPO.to_string()),
+            project_path: "/tmp/tape".to_string(),
+            git_branch: Some("main".to_string()),
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            started_at: 1_700_000_000_000,
+            meta: None,
+        })
+        .unwrap();
+        db.insert_message(&MessageRow {
+            id: "m1".to_string(),
+            session_id: "s1".to_string(),
+            parent_id: None,
+            role: "user".to_string(),
+            content: "how do we deploy the worker".to_string(),
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            timestamp: 1_700_000_000_100,
+            meta: None,
+        })
+        .unwrap();
+        make_note(
+            db,
+            "n1",
+            "deploys go through wrangler",
+            "personal",
+            Some(REPO),
+        );
+    }
+
+    fn seed_rules(db: &Db) {
+        // General repo rule: no edges, always applies.
+        make_note(
+            db,
+            "general",
+            "always run the tests",
+            "personal",
+            Some(REPO),
+        );
+        // Global rule: no repo, no edges, always applies.
+        make_note(db, "global", "never force push", "team", None);
+        // Glob-scoped rules.
+        make_note(db, "rust", "rustfmt before commit", "team", Some(REPO));
+        make_edge(db, "rust", REL_APPLIES_TO_GLOB, "src/**/*.rs");
+        make_note(
+            db,
+            "wrangler",
+            "deploy with wrangler",
+            "personal",
+            Some(REPO),
+        );
+        make_edge(db, "wrangler", REL_APPLIES_TO_GLOB, "wrangler.toml");
+        make_note(db, "docs", "docs use sentence case", "personal", Some(REPO));
+        make_edge(db, "docs", REL_APPLIES_TO_GLOB, "docs/**");
+        // Tool-scoped rule.
+        make_note(db, "bash", "quote paths in bash", "personal", Some(REPO));
+        make_edge(db, "bash", REL_APPLIES_TO_TOOL, "bash");
+        // Another repo's rule must not leak in.
+        make_note(
+            db,
+            "other",
+            "other repo rule",
+            "personal",
+            Some("github.com/acme/other"),
+        );
+    }
+
+    fn context_opts(files: &[&str], tools: &[&str]) -> ContextOptions {
+        ContextOptions {
+            repo: Some(REPO.to_string()),
+            files: files.iter().map(|file| file.to_string()).collect(),
+            tools: tools.iter().map(|tool| tool.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn rule_ids(report: &ContextReport) -> Vec<String> {
+        report
+            .rules
+            .iter()
+            .map(|rule| rule.note.id.clone())
+            .collect()
+    }
+
+    fn has_rule(report: &ContextReport, id: &str) -> bool {
+        report.rules.iter().any(|rule| rule.note.id == id)
+    }
+
+    #[test]
+    fn context_includes_notes_and_hits() {
+        let db = Db::open_in_memory().unwrap();
+        seed(&db);
+
+        let text = build(
+            &db,
+            &ContextOptions {
+                repo: Some(REPO.to_string()),
+                query: Some("deploy".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(text.contains("matches for deploy"));
+        assert!(text.contains("active notes"));
+        assert!(text.contains("wrangler"));
+
+        let session = build(
+            &db,
+            &ContextOptions {
+                session_id: Some("s1".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(session.contains("how do we deploy the worker"));
+    }
+
+    #[test]
+    fn general_rules_always_match_even_with_file_filter() {
+        let db = Db::open_in_memory().unwrap();
+        seed_rules(&db);
+
+        let report = resolve_context(&db, &context_opts(&["README.md"], &[])).unwrap();
+        assert!(has_rule(&report, "general"));
+        assert!(has_rule(&report, "global"));
+        assert!(!has_rule(&report, "rust"));
+        assert!(!has_rule(&report, "wrangler"));
+        assert!(!has_rule(&report, "docs"));
+        assert!(!has_rule(&report, "other"), "other repos must not leak in");
+        assert!(report.text.contains("always run the tests"));
+        assert!(report.text.contains("never force push"));
+    }
+
+    #[test]
+    fn glob_rules_match_exact_and_nested_files() {
+        let db = Db::open_in_memory().unwrap();
+        seed_rules(&db);
+
+        let report = resolve_context(&db, &context_opts(&["src/commands.rs"], &[])).unwrap();
+        assert!(has_rule(&report, "rust"));
+        assert!(!has_rule(&report, "docs"));
+        let rust = report
+            .rules
+            .iter()
+            .find(|rule| rule.note.id == "rust")
+            .unwrap();
+        assert_eq!(rust.matched_globs, vec!["src/**/*.rs".to_string()]);
+        assert_eq!(rust.globs, vec!["src/**/*.rs".to_string()]);
+        assert!(report.text.contains("[glob: src/**/*.rs]"));
+
+        let nested = resolve_context(&db, &context_opts(&["src/db/queries.rs"], &[])).unwrap();
+        assert!(has_rule(&nested, "rust"));
+
+        // A pattern without a slash matches at any depth (basename match).
+        let nested_manifest =
+            resolve_context(&db, &context_opts(&["apps/api/wrangler.toml"], &[])).unwrap();
+        assert!(has_rule(&nested_manifest, "wrangler"));
+        let wrangler = nested_manifest
+            .rules
+            .iter()
+            .find(|rule| rule.note.id == "wrangler")
+            .unwrap();
+        assert_eq!(wrangler.matched_globs, vec!["wrangler.toml".to_string()]);
+
+        let root_manifest = resolve_context(&db, &context_opts(&["wrangler.toml"], &[])).unwrap();
+        assert!(has_rule(&root_manifest, "wrangler"));
+    }
+
+    #[test]
+    fn glob_rules_shown_with_tags_without_file_filter() {
+        let db = Db::open_in_memory().unwrap();
+        seed_rules(&db);
+
+        let report = resolve_context(&db, &context_opts(&[], &[])).unwrap();
+        for id in ["general", "global", "rust", "wrangler", "docs", "bash"] {
+            assert!(has_rule(&report, id), "{id} should be listed unfiltered");
+        }
+        assert!(!has_rule(&report, "other"));
+        assert!(report.text.contains("[glob: wrangler.toml]"));
+        assert!(report.text.contains("[tool: bash]"));
+        // No file filter means no matched-glob bookkeeping.
+        let rust = report
+            .rules
+            .iter()
+            .find(|rule| rule.note.id == "rust")
+            .unwrap();
+        assert!(rust.matched_globs.is_empty());
+    }
+
+    #[test]
+    fn tool_rules_filter_on_tools() {
+        let db = Db::open_in_memory().unwrap();
+        seed_rules(&db);
+
+        let with_bash = resolve_context(&db, &context_opts(&[], &["bash"])).unwrap();
+        assert!(has_rule(&with_bash, "bash"));
+        let bash = with_bash
+            .rules
+            .iter()
+            .find(|rule| rule.note.id == "bash")
+            .unwrap();
+        assert_eq!(bash.matched_tools, vec!["bash".to_string()]);
+
+        let without_bash = resolve_context(&db, &context_opts(&[], &["read"])).unwrap();
+        assert!(!has_rule(&without_bash, "bash"));
+        // Glob rules stay visible when only tools are filtered.
+        assert!(has_rule(&without_bash, "rust"));
+
+        // Files and tools together are an AND across both constraints.
+        let both = resolve_context(&db, &context_opts(&["src/main.rs"], &["bash"])).unwrap();
+        assert!(has_rule(&both, "rust"));
+        assert!(has_rule(&both, "bash"));
+        let no_match = resolve_context(&db, &context_opts(&["README.md"], &["read"])).unwrap();
+        assert!(!has_rule(&no_match, "rust"));
+        assert!(!has_rule(&no_match, "bash"));
+        assert!(has_rule(&no_match, "general"));
+    }
+
+    #[test]
+    fn repo_slug_is_detected_from_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = dir.path().join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            git.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\
+             [remote \"origin\"]\n\turl = git@github.com:acme/tape.git\n",
+        )
+        .unwrap();
+
+        let db = Db::open_in_memory().unwrap();
+        seed_rules(&db);
+
+        let report = resolve_context(
+            &db,
+            &ContextOptions {
+                cwd: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.repo_slug.as_deref(), Some(REPO));
+        assert!(has_rule(&report, "general"));
+        assert!(!has_rule(&report, "other"));
+    }
+
+    #[test]
+    fn absolute_files_are_made_repo_relative() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_in_memory().unwrap();
+        seed_rules(&db);
+
+        let absolute = dir.path().join("src").join("commands.rs");
+        let report = resolve_context(
+            &db,
+            &ContextOptions {
+                repo: Some(REPO.to_string()),
+                cwd: Some(dir.path().to_path_buf()),
+                files: vec![
+                    absolute.to_string_lossy().to_string(),
+                    "./src/lib.rs".to_string(),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.files, vec!["src/commands.rs", "src/lib.rs"]);
+        assert!(has_rule(&report, "rust"));
+        assert!(report.text.starts_with("# context: 2 changed file(s)"));
+    }
+
+    #[test]
+    fn report_exposes_rule_metadata() {
+        let db = Db::open_in_memory().unwrap();
+        seed_rules(&db);
+
+        let report = resolve_context(&db, &context_opts(&["src/main.rs"], &["bash"])).unwrap();
+        let ids = rule_ids(&report);
+        assert!(!ids.is_empty());
+        assert!(report.repo_slug.as_deref() == Some(REPO));
+        assert_eq!(report.files, vec!["src/main.rs"]);
+        assert!(report.sessions.is_empty());
+        assert!(report.hits.is_empty());
+        assert_eq!(
+            report.text,
+            build(&db, &context_opts(&["src/main.rs"], &["bash"])).unwrap()
+        );
+    }
+}

@@ -1,0 +1,121 @@
+---
+name: tape
+description: Search past coding agent sessions, fetch repo/file-scoped pinned rules, pin/supersede durable team or personal rules, and query session history with tape (CLI or MCP). Use at session start, before touching unfamiliar files, when recalling past debugging decisions, or when a mistake/convention should be remembered permanently.
+---
+
+# tape
+
+`tape` is local-first memory for coding agents. Every Pi, Claude Code, Codex
+and Antigravity transcript on this machine lands in one SQLite database
+(full-text searchable), and durable rules sync through an append-only R2/S3
+bucket. Query it before guessing; write to it when a lesson should outlive the
+session.
+
+## When to use it
+
+| Situation | Call |
+| --- | --- |
+| Session start, PR review, unfamiliar area | `context` with the files in play |
+| "Did we hit this error before?" | `search` then `get <id> --around 4` |
+| A gotcha or convention must stick | `pin` (personal) or `pin --team` |
+| An existing rule is now wrong | `supersede <id> "<new rule>"` |
+| A rule should reach teammates | `promote <id>` then `sync --rules-only --push` |
+| A rule must stop applying | `unpin <id>` |
+| Counting, joining, auditing history | `sql "<select>"` |
+| Connecting history to code | `link <session-id> <commit-sha>` |
+
+Do not pin transient task state. Pin invariants: deploy commands, generated
+files, forbidden APIs, review conventions.
+
+## Two surfaces: use whichever is available
+
+If the `tape` MCP server is connected, prefer its tools (same semantics, no
+shell quoting):
+
+`tape_context`, `tape_search`, `tape_get`, `tape_list`, `tape_pin`,
+`tape_supersede`, `tape_unpin`, `tape_promote`, `tape_notes`, `tape_sql`,
+`tape_sync`, `tape_link`
+
+In a shell, use the CLI: `tape context`, `tape search`, `tape get`,
+`tape list`, `tape pin`, `tape supersede`, `tape unpin`, `tape promote`,
+`tape notes`, `tape sql`, `tape sync`, `tape link`, `tape ingest`.
+
+Read commands run a local transcript ingest first. Add `--no-sync` (CLI) or
+`"no_sync": true` (MCP) when rapid-firing several queries back to back.
+
+## Recipes
+
+### Starting work on files
+
+```sh
+tape context --files $(git diff --name-only origin/main)
+tape context --files src/commands.rs --tools bash
+```
+
+Rules with no scope edges always apply; glob-scoped rules apply only when a
+listed file matches; tool-scoped rules apply only when that tool is listed.
+Without `--files`/`--tools` every rule is printed with its tags, which is the
+cheap way to see what is pinned.
+
+### Drilling into past sessions
+
+```sh
+tape search "wrangler deploy"
+tape get 0192abcd --around 4
+tape search --tools "ENOENT package.json"
+tape list --tree <root_session_id>
+```
+
+`search` prints compact TSV: `id`, `kind`, `root_session`, `role`, `repo`,
+`author`, `snippet`. Ids are short prefixes; pass them straight to `get` (and
+to `supersede` / `unpin` / `promote`). `--tree` follows subagent sessions.
+
+### Pinning and evolving rules
+
+```sh
+tape pin --glob="wrangler.toml" "Deploy with wrangler, never with raw API calls"
+tape pin --glob="src/**/*.rs" --tool=bash "Run cargo fmt before committing"
+tape pin --global "Never force push to a shared branch"
+tape notes                       # full ids, scopes, glob/tool edges
+tape supersede <id> "New rule text"        # inherits the old globs/tools
+tape supersede <id> "Docs rule" --glob="docs/**"
+tape promote <id>                # personal -> team, edges follow
+tape unpin <id>                  # tombstone, history kept
+```
+
+Rules are append-only: nothing is edited or deleted, so `promote`,
+`supersede` and `unpin` all write a new note that hides the old one.
+
+### Read-only SQL
+
+```sh
+tape sql "SELECT role, count(*) FROM messages GROUP BY role"
+tape sql "SELECT name, args ->> '$.path' AS path FROM tool_calls WHERE name = 'write'"
+tape sql "SELECT content, repo_slug FROM active_notes"
+tape sql "SELECT rel, dst_id FROM edges WHERE rel = 'applies_to_glob'"
+```
+
+Useful tables: `sessions`, `messages`, `tool_calls` (JSONB `args`), `notes`,
+`edges`, and the `active_notes` view (hides tombstoned and superseded notes).
+Writes are refused; this path is always read-only.
+
+### CI code review
+
+Rules only, no transcripts:
+
+```sh
+tape sync --rules-only
+tape context --files $(git diff --name-only origin/main)
+```
+
+After pinning during a review, publish the rules back:
+
+```sh
+tape sync --rules-only --push
+```
+
+### Passing the database explicitly
+
+`--db /path/to/memory.db` and `--config /path/to/config.toml` override the
+defaults (`~/.local/share/tape/memory.db`, `~/.config/tape/config.toml`).
+`--json` emits machine-readable output for every command.

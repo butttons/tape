@@ -1,0 +1,263 @@
+//! SQLite storage layer for tape.
+//!
+//! Layout:
+//!   * [`Db`] owns a single `rusqlite::Connection`.
+//!   * Row structs ([`SessionRow`], [`MessageRow`], ...) are plain serde types
+//!     that are also pushed to / pulled from remote object storage verbatim.
+//!   * All query helpers live in [`queries`] and are re-exported here.
+//!
+//! Time units: every `*_at`, `timestamp`, `started_at` and `created_at` field is
+//! Unix epoch **milliseconds** (UTC). Use `chrono::Utc::now().timestamp_millis()`.
+
+pub mod queries;
+
+pub use queries::*;
+
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// The schema, applied on every read-write open (all statements are IF NOT EXISTS).
+pub const SCHEMA: &str = include_str!("schema.sql");
+
+/// A handle to the tape memory database.
+pub struct Db {
+    conn: Connection,
+}
+
+impl std::fmt::Debug for Db {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Db").finish_non_exhaustive()
+    }
+}
+
+impl Db {
+    /// Open (creating if needed) a read-write database at `path`.
+    ///
+    /// Creates parent directories, sets WAL mode and a 5s busy timeout, then
+    /// applies [`SCHEMA`] idempotently.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("creating database directory {}", parent.display()))?;
+            }
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("opening database {}", path.display()))?;
+        Self::init(conn).with_context(|| format!("initialising database {}", path.display()))
+    }
+
+    /// Open a private in-memory database (tests only).
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    /// Open an existing database read-only.
+    ///
+    /// Used by `tape sql`; writes fail at prepare/execute time.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)
+            .with_context(|| format!("opening database {} read-only", path.display()))?;
+        conn.busy_timeout(Duration::from_millis(5000))?;
+        Ok(Self { conn })
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.busy_timeout(Duration::from_millis(5000))?;
+        // journal_mode returns a row, so it cannot go through execute().
+        // In-memory databases answer "memory" instead of "wal"; both are fine.
+        let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self { conn })
+    }
+
+    /// Escape hatch for code that needs the raw connection (sync, migrations).
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Row types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionRow {
+    pub id: String,
+    pub parent_session_id: Option<String>,
+    pub root_session_id: Option<String>,
+    pub parent_tool_call_id: Option<String>,
+    pub agent_name: Option<String>,
+    pub harness: String,
+    pub native_id: Option<String>,
+    pub repo_slug: Option<String>,
+    pub project_path: String,
+    pub git_branch: Option<String>,
+    pub author_id: String,
+    pub machine_id: String,
+    pub started_at: i64,
+    pub meta: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageRow {
+    pub id: String,
+    pub session_id: String,
+    pub parent_id: Option<String>,
+    pub role: String,
+    pub content: String,
+    pub author_id: String,
+    pub machine_id: String,
+    pub timestamp: i64,
+    pub meta: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCallRow {
+    pub id: String,
+    pub session_id: String,
+    pub message_id: String,
+    pub name: String,
+    pub args: Value,
+    pub output: Option<String>,
+    pub is_error: bool,
+    pub author_id: String,
+    pub machine_id: String,
+    pub timestamp: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoteRow {
+    pub id: String,
+    pub content: String,
+    pub scope: String,
+    pub repo_slug: Option<String>,
+    pub source_msg_id: Option<String>,
+    pub supersedes_id: Option<String>,
+    pub is_tombstone: bool,
+    pub author_id: String,
+    pub machine_id: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeRow {
+    pub id: String,
+    pub src_id: String,
+    pub rel: String,
+    pub dst_id: String,
+    pub scope: String,
+    pub author_id: String,
+    pub machine_id: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngestCursor {
+    pub file_path: String,
+    pub harness: String,
+    pub byte_offset: i64,
+    pub file_size: i64,
+    pub mtime_ns: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushCursor {
+    pub remote_name: String,
+    pub table_name: String,
+    pub last_rowid: i64,
+    pub last_seq: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PullCursor {
+    pub remote_name: String,
+    pub prefix: String,
+    pub last_segment_key: String,
+    pub updated_at: i64,
+}
+
+/// One ranked search result.
+///
+/// `kind` is one of [`KIND_MESSAGE`], [`KIND_TOOL_CALL`], [`KIND_NOTE`].
+/// For notes, `session_id` and `root_session_id` are `None`.
+/// `role_or_name` is the message role or the tool name (note scope for notes).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub kind: String,
+    pub id: String,
+    pub session_id: Option<String>,
+    pub root_session_id: Option<String>,
+    pub repo_slug: Option<String>,
+    pub author_id: String,
+    pub role_or_name: String,
+    pub timestamp: i64,
+    pub snippet: String,
+}
+
+/// Filters for `tape list`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListSessionsFilter {
+    /// Match a full `repo_slug` or its trailing segment (`repo` matches
+    /// `github.com/org/repo`).
+    pub repo: Option<String>,
+    pub harness: Option<String>,
+    /// Include child / subagent sessions (default: roots only).
+    pub all: bool,
+    /// Show one session tree: the given session, its root and every row sharing
+    /// that root. Ordering switches to oldest-first.
+    pub tree_session_id: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// Filters for `tape search`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SearchFilter {
+    pub query: String,
+    pub include_tools: bool,
+    pub repo: Option<String>,
+    pub author: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// Bundle returned by [`Db::get_session_with_data`]:
+/// `(session, messages, tool_calls, edges)`.
+pub type SessionBundle = (SessionRow, Vec<MessageRow>, Vec<ToolCallRow>, Vec<EdgeRow>);
+
+/// Result of `tape get <id>`: the exact item plus conversational context.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GetResult {
+    /// One of `message`, `tool_call`, `session`, `note`.
+    pub kind: String,
+    pub id: String,
+    pub message: Option<MessageRow>,
+    pub tool_call: Option<ToolCallRow>,
+    pub session: Option<SessionRow>,
+    pub note: Option<NoteRow>,
+    /// Conversation window around the hit, **including** the hit itself,
+    /// oldest first. Empty when `around == 0` and the hit is not a session.
+    pub around: Vec<MessageRow>,
+    /// Tool calls belonging to the messages in `around` (or the whole session).
+    pub tool_calls: Vec<ToolCallRow>,
+}
+
+impl GetResult {
+    pub fn new(kind: &str, id: impl Into<String>) -> Self {
+        Self {
+            kind: kind.to_string(),
+            id: id.into(),
+            ..Default::default()
+        }
+    }
+}
