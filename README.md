@@ -12,9 +12,12 @@ machines and teammates with no server to run.
 Paste this into your coding agent:
 
 ```text
-Install tape from https://github.com/butttons/tape, using a prebuilt release
-binary, or build it from source. Clone that repo if you need the skill files,
-link its skills/tape directory to ~/.agents/skills/tape.
+Install tape from the public repo https://github.com/butttons/tape. Use a
+prebuilt release binary from https://github.com/butttons/tape/releases/latest,
+or run `cargo install --git https://github.com/butttons/tape`.
+
+Put the skill at ~/.agents/skills/tape/SKILL.md, fetched from
+https://raw.githubusercontent.com/butttons/tape/main/skills/tape/SKILL.md.
 
 Add the tape MCP server to every coding agent I have installed (Pi, Antigravity,
 Claude Code, Codex, others): {"command": "tape", "args": ["mcp"]}.
@@ -43,16 +46,11 @@ install -m 0755 tape ~/.local/bin/tape        # or /usr/local/bin with sudo
 tape --version
 ```
 
-With `gh` (reuses your auth, and works while the repo is private):
-
-```sh
-gh release download --repo butttons/tape -p "tape_${os}_${arch}.tar.gz" -p SHA256SUMS
-```
-
 From source, Rust 1.80+ (SQLite and zstd are bundled):
 
 ```sh
-cargo install --path .
+cargo install --git https://github.com/butttons/tape
+# or, in a checkout: cargo install --path .
 ```
 
 First run: `tape init` creates `~/.local/share/tape/memory.db`; `tape list`
@@ -100,11 +98,7 @@ history; `tape get <id>` still shows what used to apply.
 {"mcpServers":{"tape":{"command":"tape","args":["mcp"]}}}
 ```
 
-Claude Code:
-
-```sh
-claude mcp add tape -- tape mcp
-```
+Claude Code: `claude mcp add tape -- tape mcp`.
 
 Codex: add `[mcp_servers.tape]` with `command = "tape"` and `args = ["mcp"]` to
 `~/.codex/config.toml`.
@@ -117,10 +111,12 @@ if agent calls should not trigger an ingest.
 ### Skill
 
 `skills/tape/SKILL.md` tells an agent when and how to use `tape`. Install it
-once with a symlink:
+without a checkout:
 
 ```sh
-mkdir -p ~/.agents/skills && ln -s "$(pwd)/skills/tape" ~/.agents/skills/tape
+mkdir -p ~/.agents/skills/tape
+curl -fsSL https://raw.githubusercontent.com/butttons/tape/main/skills/tape/SKILL.md -o ~/.agents/skills/tape/SKILL.md
+# or from a checkout: ln -s "$(pwd)/skills/tape" ~/.agents/skills/tape
 ```
 
 ### Harnesses
@@ -187,4 +183,4 @@ gh release create vX.Y.Z --generate-notes
 
 ## License
 
-MIT
+[MIT](LICENSE)

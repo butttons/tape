@@ -6,6 +6,8 @@ rust-version = "1.80"
 description = "Local-first memory for coding agents"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/butttons/tape"
+homepage = "https://github.com/butttons/tape"
 
 [[bin]]
 name = "tape"
