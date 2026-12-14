@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "SessionEnd": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh -c 'TAPE=$(command -v tape 2>/dev/null || ([ -x \"$HOME/.cargo/bin/tape\" ] && echo \"$HOME/.cargo/bin/tape\") || ([ -x \"$HOME/.local/bin/tape\" ] && echo \"$HOME/.local/bin/tape\")); if [ -n \"$TAPE\" ]; then (\"$TAPE\" sync --local </dev/null >/dev/null 2>&1 &); fi'",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

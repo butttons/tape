@@ -126,6 +126,14 @@ Auto-discovered: `pi`, `claude-code`, `codex`, `antigravity`, `kimi-code`,
 else works today via `tape ingest --harness generic`; for first-class support see
 [docs/adding-a-harness.md](docs/adding-a-harness.md).
 
+### Auto-indexing hooks & extensions
+
+Read commands and MCP calls ingest local transcripts on demand. To index
+automatically at session boundaries, see
+[extensions/README.md](extensions/README.md) for ready-to-install hooks and
+extensions for **Pi**, **Antigravity**, and **Claude Code**, plus generic setup
+instructions for other harnesses.
+
 ## Sync across machines, teammates, and CI
 
 Everything lives in `~/.config/tape/config.toml`; a missing file is fine, since
