@@ -235,6 +235,23 @@ systemctl --user enable --now tape-daemon.service
 loginctl enable-linger "$USER"
 ```
 
+**Invite a teammate to sync one repository:**
+
+Paste this to a colleague (or directly into their coding agent) with your
+`iroh://` ticket and repo name:
+
+```text
+Install tape from https://github.com/butttons/tape/releases/latest (or `cargo install --git https://github.com/butttons/tape`), add the MCP server `{"command": "tape", "args": ["mcp"]}` to my coding agent, and add this to ~/.config/tape/config.toml:
+
+[remotes.team]
+kind = "team"
+endpoint = "iroh://<ticket>"
+repos = ["*<repo-name>"]
+sync_transcripts = true
+
+Then run `tape sync` and set up `tape daemon` in the background (launchd on macOS or systemd --user on Linux, see https://github.com/butttons/tape#option-1-infrastructure-less-p2p-sync-iroh).
+```
+
 ### Option 2: S3 / R2 object storage
 
 Best for always-on async sync, larger teams, or stateless CI jobs.
