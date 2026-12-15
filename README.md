@@ -4,8 +4,8 @@ Local-first memory for coding agents.
 
 `tape` keeps a local, searchable history of every coding-agent session you run,
 and lets you pin rules that get injected into future sessions and PR reviews.
-One Rust binary, one SQLite file, and an optional S3 or R2 bucket to sync across
-machines and teammates with no server to run.
+One Rust binary, one SQLite file, and optional sync across machines and
+teammates — either **infrastructure-less P2P via Iroh** or an **S3 / R2 bucket**.
 
 ## Let your agent set it up
 
@@ -22,8 +22,9 @@ https://raw.githubusercontent.com/butttons/tape/main/skills/tape/SKILL.md.
 Add the tape MCP server to every coding agent I have installed (Pi, Antigravity,
 Claude Code, Codex, others): {"command": "tape", "args": ["mcp"]}.
 
-Run `tape sync --local` to ingest my existing sessions. Then ask if I want an R2
-or S3 bucket in ~/.config/tape/config.toml to sync across machines or teammates.
+Run `tape sync --local` to ingest my existing sessions. Then ask if I want to
+set up remote sync in ~/.config/tape/config.toml (either zero-infra P2P with
+`tape remote init-iroh` + `tape daemon`, or an R2/S3 bucket).
 ```
 
 ## Install
@@ -46,7 +47,8 @@ install -m 0755 tape ~/.local/bin/tape        # or /usr/local/bin with sudo
 tape --version
 ```
 
-From source, Rust 1.80+ (SQLite and zstd are bundled):
+From source, Rust 1.91+ (SQLite and zstd are bundled; pass `--no-default-features`
+to build without the Iroh P2P backend):
 
 ```sh
 cargo install --git https://github.com/butttons/tape
@@ -77,8 +79,10 @@ tape context --files src/main.rs   # only the rules that match those files
 tape sql "SELECT role, count(*) FROM messages GROUP BY role"
 tape link 0192abcd 4f9c2ab         # attach a session to a commit
 tape share 0192abcd --remote personal
+tape remote init-iroh              # mint a shareable iroh:// P2P sync ticket
+tape daemon                        # background Iroh P2P sync daemon (30s interval)
 some-agent --print-transcript | tape ingest --harness generic
-tape mcp                           # stdio MCP server
+tape mcp                           # stdio MCP server (auto-starts Iroh daemon if configured)
 ```
 
 Global flags, before or after the subcommand: `--json`, `--no-sync`,
@@ -137,7 +141,49 @@ instructions for other harnesses.
 ## Sync across machines, teammates, and CI
 
 Everything lives in `~/.config/tape/config.toml`; a missing file is fine, since
-every field has a default.
+every field has a default. `tape` supports two remote sync backends — use
+whichever fits, or mix both in the same config.
+
+### Option 1: Infrastructure-less P2P sync (Iroh)
+
+Best for syncing across your own machines or a small team (~10 people) with
+**zero cloud accounts, buckets, or IAM keys**. Powered by
+[Iroh](https://iroh.computer) (`iroh-docs` + `iroh-blobs` + `iroh-gossip`) with
+QUIC hole-punching, relay fallback, and end-to-end encryption.
+
+1. On one machine, mint a shared document ticket:
+
+```sh
+tape remote init-iroh
+```
+
+2. Add the printed `iroh://...` endpoint to `~/.config/tape/config.toml` on
+   every machine or teammate's laptop:
+
+```toml
+[remotes.team]
+kind = "team" # or "personal" to sync all transcripts
+endpoint = "iroh://<ticket>"
+repos = ["*my-repo"]
+sync_transcripts = true
+```
+
+3. Keep peers connected in the background with `tape daemon` (e.g. via
+   `launchd` on macOS or `systemd --user` on Linux):
+
+```sh
+tape daemon --interval 30
+```
+
+`tape daemon` listens on a local Unix socket (`<db_dir>/iroh/daemon.sock`) so
+`tape sync` and `tape share` talk to the live node without lock contention, and
+it automatically pulls incoming segments as teammates push them. If you don't run
+a standalone daemon, `tape mcp` automatically starts one in the background while
+your coding agent is open.
+
+### Option 2: S3 / R2 object storage
+
+Best for always-on async sync, larger teams, or stateless CI jobs.
 
 ```toml
 author_id = "alice"
@@ -167,8 +213,8 @@ sync_transcripts = false
   so transcripts stay on disk unless you opt in or run `tape share`.
 - Credentials are literals or `env:VAR` names; a missing variable is an error,
   never an empty key. Any S3-compatible endpoint works.
-- Every row pushed to a team bucket is scrubbed of API keys, tokens and private
-  key material first.
+- Every row pushed to a team remote (both Iroh and S3) is scrubbed of API keys,
+  tokens and private key material first.
 
 Pull only the team rules in CI and ask what applies to the diff:
 
