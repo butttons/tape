@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/icon.svg" alt="tape icon" width="72" height="72" />
+</p>
+
 # tape
 
 Local-first memory for coding agents.
