@@ -726,46 +726,66 @@ async fn pull_prefix(
     target: &PullTarget<'_>,
     report: &mut RemoteSyncReport,
 ) -> Result<()> {
-    // Share keys sort before/after numbered keys depending on the id, so they
-    // get their own cursor; a numbered segment written later can then never be
-    // skipped just because a share object was the last key seen.
-    let cursor_key = match target.class {
+    // Track pull cursors per `(repo, author, machine)` stream directory so a
+    // repo or machine whose key sorts alphabetically before an already-pulled
+    // stream is never skipped. Share keys still get their own `#share` suffix.
+    let cursor_base = match target.class {
         KeyClass::Segment => target.cursor_key.to_string(),
         KeyClass::Share => format!("{}#share", target.cursor_key),
     };
-    let last = db
-        .get_pull_cursor(remote_name, &cursor_key)?
-        .map(|cursor| cursor.last_segment_key)
-        .unwrap_or_default();
 
-    let mut pending: Vec<String> = store
-        .list_keys(target.list_prefix)
-        .await?
-        .into_iter()
-        .filter(|key| key.ends_with(".ndjson.zst"))
-        .filter(|key| is_share_key(key) == matches!(target.class, KeyClass::Share))
-        .filter(|key| target.filter.matches(key))
-        .filter(|key| key.as_str() > last.as_str())
-        .collect();
-    pending.sort();
+    let mut by_stream: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for key in store.list_keys(target.list_prefix).await? {
+        if !key.ends_with(".ndjson.zst") {
+            continue;
+        }
+        if is_share_key(&key) != matches!(target.class, KeyClass::Share) {
+            continue;
+        }
+        if !target.filter.matches(&key) {
+            continue;
+        }
+        let stream = stream_dir(&key).to_string();
+        by_stream.entry(stream).or_default().push(key);
+    }
 
-    for key in pending {
-        let data = store
-            .get_bytes(&key)
-            .await
-            .with_context(|| format!("downloading segment {key}"))?;
-        let records = decode_segment(&data)?;
-        let applied = apply_records(db, &records)?;
-        report.pulled_segments += 1;
-        report.pulled_rows += applied;
-        db.upsert_pull_cursor(&PullCursor {
-            remote_name: remote_name.to_string(),
-            prefix: cursor_key.clone(),
-            last_segment_key: key.clone(),
-            updated_at: now_ms(),
-        })?;
+    for (stream, mut keys) in by_stream {
+        keys.sort();
+        let stream_cursor_key = format!("{cursor_base}@{stream}");
+        let last = db
+            .get_pull_cursor(remote_name, &stream_cursor_key)?
+            .map(|cursor| cursor.last_segment_key)
+            .unwrap_or_default();
+
+        for key in keys {
+            if key.as_str() <= last.as_str() {
+                continue;
+            }
+            let data = store
+                .get_bytes(&key)
+                .await
+                .with_context(|| format!("downloading segment {key}"))?;
+            let records = decode_segment(&data)?;
+            let applied = apply_records(db, &records)?;
+            report.pulled_segments += 1;
+            report.pulled_rows += applied;
+            db.upsert_pull_cursor(&PullCursor {
+                remote_name: remote_name.to_string(),
+                prefix: stream_cursor_key.clone(),
+                last_segment_key: key.clone(),
+                updated_at: now_ms(),
+            })?;
+        }
     }
     Ok(())
+}
+
+/// Directory portion of a segment key (`<prefix>/<repo>/<author>/<machine>`).
+fn stream_dir(key: &str) -> &str {
+    match key.rsplit_once('/') {
+        Some((dir, _)) => dir,
+        None => "",
+    }
 }
 
 /// Apply one segment's rows in a single transaction.
