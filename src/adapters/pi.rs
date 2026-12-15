@@ -361,6 +361,7 @@ fn message_meta(message: &Value) -> Option<Value> {
             meta.insert(key.to_string(), json!(value));
         }
     }
+    super::merge_usage_meta(&mut meta, message);
     if meta.is_empty() {
         None
     } else {

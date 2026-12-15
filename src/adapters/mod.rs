@@ -539,6 +539,106 @@ pub(crate) fn ensure_anchor_message(
     Ok((id, inserted))
 }
 
+/// Extract normalized token-economics fields (`input_tokens`, `output_tokens`,
+/// `cache_read_tokens`, `cache_write_tokens`, `cost_usd`) from a harness
+/// message or usage object into `meta`.
+///
+/// Accepts either a wrapper object containing a `usage` / `tokens` sub-object
+/// (like Pi, Claude Code, OpenCode, Command Code) or a flat usage object.
+pub(crate) fn merge_usage_meta(meta: &mut serde_json::Map<String, Value>, source: &Value) {
+    let usage = source
+        .get("usage")
+        .or_else(|| source.get("tokens"))
+        .unwrap_or(source);
+
+    if let Some(v) = first_u64(
+        usage,
+        &[
+            "input_tokens",
+            "inputTokens",
+            "input",
+            "prompt_tokens",
+            "promptTokens",
+        ],
+    ) {
+        meta.insert("input_tokens".to_string(), Value::from(v));
+    }
+    if let Some(v) = first_u64(
+        usage,
+        &[
+            "output_tokens",
+            "outputTokens",
+            "output",
+            "completion_tokens",
+            "completionTokens",
+        ],
+    ) {
+        meta.insert("output_tokens".to_string(), Value::from(v));
+    }
+    let cache_read = first_u64(
+        usage,
+        &[
+            "cache_read_tokens",
+            "cache_read_input_tokens",
+            "cacheRead",
+            "cache_read",
+            "cached_tokens",
+        ],
+    )
+    .or_else(|| {
+        usage
+            .get("cache")
+            .and_then(|c| c.get("read"))
+            .and_then(Value::as_u64)
+    });
+    if let Some(v) = cache_read {
+        meta.insert("cache_read_tokens".to_string(), Value::from(v));
+    }
+
+    let cache_write = first_u64(
+        usage,
+        &[
+            "cache_write_tokens",
+            "cache_creation_input_tokens",
+            "cacheWrite",
+            "cache_write",
+        ],
+    )
+    .or_else(|| {
+        usage
+            .get("cache")
+            .and_then(|c| c.get("write"))
+            .and_then(Value::as_u64)
+    });
+    if let Some(v) = cache_write {
+        meta.insert("cache_write_tokens".to_string(), Value::from(v));
+    }
+
+    let cost = usage
+        .get("cost")
+        .and_then(|c| {
+            c.as_f64()
+                .or_else(|| c.get("total").and_then(Value::as_f64))
+        })
+        .or_else(|| first_f64(usage, &["cost_usd", "total_cost_usd", "costUSD"]))
+        .or_else(|| first_f64(source, &["cost_usd", "total_cost_usd", "costUSD", "cost"]));
+    if let Some(c) = cost {
+        if let Some(num) = serde_json::Number::from_f64(c) {
+            meta.insert("cost_usd".to_string(), Value::Number(num));
+        }
+    }
+}
+
+fn first_u64(obj: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_u64))
+}
+
+fn first_f64(obj: &Value, keys: &[&str]) -> Option<f64> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_f64))
+}
+
 // ---------------------------------------------------------------------------
 // Automatic edge extraction
 // ---------------------------------------------------------------------------
@@ -1328,5 +1428,63 @@ mod tests {
             db.messages_for_session(&session_id).unwrap()[0].role,
             "assistant".to_string()
         );
+    }
+
+    #[test]
+    fn merge_usage_meta_normalizes_harness_shapes() {
+        // Pi shape: usage.{input, output, cacheRead, cacheWrite, cost.total}
+        let mut pi_meta = serde_json::Map::new();
+        merge_usage_meta(
+            &mut pi_meta,
+            &json!({
+                "usage": {
+                    "input": 1200,
+                    "output": 340,
+                    "cacheRead": 800,
+                    "cacheWrite": 150,
+                    "cost": { "total": 0.0125 }
+                }
+            }),
+        );
+        assert_eq!(pi_meta["input_tokens"], json!(1200));
+        assert_eq!(pi_meta["output_tokens"], json!(340));
+        assert_eq!(pi_meta["cache_read_tokens"], json!(800));
+        assert_eq!(pi_meta["cache_write_tokens"], json!(150));
+        assert_eq!(pi_meta["cost_usd"], json!(0.0125));
+
+        // Claude Code shape: usage.{input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens}
+        let mut cc_meta = serde_json::Map::new();
+        merge_usage_meta(
+            &mut cc_meta,
+            &json!({
+                "usage": {
+                    "input_tokens": 500,
+                    "output_tokens": 200,
+                    "cache_read_input_tokens": 4000,
+                    "cache_creation_input_tokens": 300
+                },
+                "costUSD": 0.042
+            }),
+        );
+        assert_eq!(cc_meta["input_tokens"], json!(500));
+        assert_eq!(cc_meta["output_tokens"], json!(200));
+        assert_eq!(cc_meta["cache_read_tokens"], json!(4000));
+        assert_eq!(cc_meta["cache_write_tokens"], json!(300));
+        assert_eq!(cc_meta["cost_usd"], json!(0.042));
+
+        // OpenCode shape: tokens.{input, output, cache.{read, write}} + top-level cost
+        let mut oc_meta = serde_json::Map::new();
+        merge_usage_meta(
+            &mut oc_meta,
+            &json!({
+                "tokens": { "input": 900, "output": 100, "cache": { "read": 250, "write": 50 } },
+                "cost": 0.005
+            }),
+        );
+        assert_eq!(oc_meta["input_tokens"], json!(900));
+        assert_eq!(oc_meta["output_tokens"], json!(100));
+        assert_eq!(oc_meta["cache_read_tokens"], json!(250));
+        assert_eq!(oc_meta["cache_write_tokens"], json!(50));
+        assert_eq!(oc_meta["cost_usd"], json!(0.005));
     }
 }

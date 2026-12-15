@@ -916,6 +916,7 @@ fn message_meta(record: &Value) -> Option<Value> {
     if let Some(provider) = record.get("provider").and_then(Value::as_str) {
         meta.insert("provider".to_string(), json!(provider));
     }
+    super::merge_usage_meta(&mut meta, record);
     if meta.is_empty() {
         None
     } else {

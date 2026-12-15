@@ -401,8 +401,16 @@ fn agent_from_path(path: &Path) -> Option<String> {
 }
 
 fn model_meta(message: &Value) -> Option<Value> {
-    let model = message.get("model").and_then(Value::as_str)?;
-    Some(json!({ "model": model }))
+    let mut meta = serde_json::Map::new();
+    if let Some(model) = message.get("model").and_then(Value::as_str) {
+        meta.insert("model".to_string(), json!(model));
+    }
+    super::merge_usage_meta(&mut meta, message);
+    if meta.is_empty() {
+        None
+    } else {
+        Some(Value::Object(meta))
+    }
 }
 
 #[cfg(test)]

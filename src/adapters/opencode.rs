@@ -455,6 +455,31 @@ fn ingest_message(
         .filter(|parent| !parent.is_empty() && *parent != record.id.as_str())
         .map(|parent| message_id(harness, &session.native_id, parent));
     let tape_message_id = message_id(harness, &session.native_id, &record.id);
+    let meta = {
+        let mut m = serde_json::Map::new();
+        if let Some(model) = record
+            .data
+            .get("modelID")
+            .or_else(|| record.data.get("model"))
+            .and_then(Value::as_str)
+        {
+            m.insert("model".to_string(), json!(model));
+        }
+        if let Some(provider) = record
+            .data
+            .get("providerID")
+            .or_else(|| record.data.get("provider"))
+            .and_then(Value::as_str)
+        {
+            m.insert("provider".to_string(), json!(provider));
+        }
+        super::merge_usage_meta(&mut m, &record.data);
+        if m.is_empty() {
+            None
+        } else {
+            Some(Value::Object(m))
+        }
+    };
     let inserted = db.insert_message(&MessageRow {
         id: tape_message_id.clone(),
         session_id: session.tape_id.clone(),
@@ -464,7 +489,7 @@ fn ingest_message(
         author_id: ctx.author_id.clone(),
         machine_id: ctx.machine_id.clone(),
         timestamp,
-        meta: None,
+        meta,
     })?;
     if inserted {
         stats.messages_added += 1;
