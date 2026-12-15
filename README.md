@@ -237,8 +237,12 @@ loginctl enable-linger "$USER"
 
 **Invite a teammate to sync one repository:**
 
-Paste this to a colleague (or directly into their coding agent) with your
-`iroh://` ticket and repo name:
+1. Mint a dedicated team ticket on your machine (`tape remote init-iroh`) so you
+   keep team data separate from your personal mesh, and add it to your own
+   `~/.config/tape/config.toml` with `kind = "team"`.
+2. Send the printed `iroh://...` ticket to your colleague (e.g. via Slack or
+   1Password) along with the prompt below (they can paste it directly into their
+   coding agent):
 
 ```text
 Install tape from https://github.com/butttons/tape/releases/latest (or `cargo install --git https://github.com/butttons/tape`), add the MCP server `{"command": "tape", "args": ["mcp"]}` to my coding agent, and add this to ~/.config/tape/config.toml:
