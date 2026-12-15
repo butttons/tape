@@ -5,11 +5,12 @@ description: Search past coding agent sessions, fetch repo/file-scoped pinned ru
 
 # tape
 
-`tape` is local-first memory for coding agents. Every Pi, Claude Code, Codex
-and Antigravity transcript on this machine lands in one SQLite database
-(full-text searchable), and durable rules sync through an append-only R2/S3
-bucket. Query it before guessing; write to it when a lesson should outlive the
-session.
+`tape` is local-first memory for coding agents. Transcripts from all supported
+harnesses (Pi, Claude Code, Codex, Antigravity, Kimi Code, Command Code,
+OpenCode, ZCode) land in one SQLite database (full-text searchable), and durable
+rules/sessions sync across machines and teammates via either **Iroh P2P**
+(`iroh://`) or an **R2/S3 bucket**. Query it before guessing; write to it when a
+lesson should outlive the session.
 
 ## When to use it
 

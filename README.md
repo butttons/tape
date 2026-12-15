@@ -42,8 +42,10 @@ curl -fsSLO "https://github.com/butttons/tape/releases/latest/download/SHA256SUM
 grep "tape_${os}_${arch}\.tar\.gz" SHA256SUMS > expected.sha256
 sha256sum -c expected.sha256 2>/dev/null || shasum -a 256 -c expected.sha256
 
+mkdir -p ~/.local/bin
 tar -xzf "tape_${os}_${arch}.tar.gz" tape
 install -m 0755 tape ~/.local/bin/tape        # or /usr/local/bin with sudo
+export PATH="$HOME/.local/bin:$PATH"          # add to ~/.zshrc or ~/.bashrc
 tape --version
 ```
 
@@ -55,15 +57,16 @@ cargo install --git https://github.com/butttons/tape
 # or, in a checkout: cargo install --path .
 ```
 
-First run: `tape init` creates `~/.local/share/tape/memory.db`; `tape list`
-ingests local transcripts and lists sessions.
+The database (`~/.local/share/tape/memory.db`) is created automatically on first
+use (`tape sync --local` or `tape list`).
 
 ## Everyday commands
 
 ```sh
 tape sync                          # ingest local transcripts, then push and pull remotes
-tape list                          # root sessions, newest first
-tape list --tree 0192abcd          # one session tree, oldest first
+tape sync --local                  # ingest local transcripts only (skip remotes)
+tape list                          # top-level sessions, newest first
+tape list --tree 0192abcd          # one session + its subagent tree, oldest first
 tape search "wrangler deploy"      # full-text search over messages and rules
 tape search "ENOENT" --tools       # include tool names and output
 tape search "rate limit" --repo tape --author alice
@@ -73,16 +76,14 @@ tape pin "No force push on shared branches" --global
 tape pin "Handle 429 with backoff" --team --repo github.com/acme/tape
 tape notes                         # active rules with full ids and scopes
 tape supersede 0192abcd "Deploy with wrangler and tail the logs"
-tape promote 0192abcd              # personal rule becomes team scoped, edges follow
+tape promote 0192abcd              # personal rule becomes team scoped, glob/tool scopes follow
 tape unpin 0192abcd                # alias: rm
 tape context --files src/main.rs   # only the rules that match those files
 tape sql "SELECT role, count(*) FROM messages GROUP BY role"
 tape link 0192abcd 4f9c2ab         # attach a session to a commit
-tape share 0192abcd --remote personal
-tape remote init-iroh              # mint a shareable iroh:// P2P sync ticket
-tape daemon                        # background Iroh P2P sync daemon (30s interval)
+tape share 0192abcd --remote team  # explicitly share one transcript to a team remote
 some-agent --print-transcript | tape ingest --harness generic
-tape mcp                           # stdio MCP server (auto-starts Iroh daemon if configured)
+tape mcp                           # stdio MCP server
 ```
 
 Global flags, before or after the subcommand: `--json`, `--no-sync`,
@@ -110,7 +111,7 @@ Codex: add `[mcp_servers.tape]` with `command = "tape"` and `args = ["mcp"]` to
 Twelve tools: `tape_context`, `tape_search`, `tape_get`, `tape_list`,
 `tape_pin`, `tape_supersede`, `tape_unpin`, `tape_promote`, `tape_notes`,
 `tape_sql`, `tape_sync`, `tape_link`. Start the server as `tape --no-sync mcp`
-if agent calls should not trigger an ingest.
+if agent calls should not trigger local transcript ingest.
 
 ### Skill
 
@@ -144,45 +145,77 @@ Everything lives in `~/.config/tape/config.toml`; a missing file is fine, since
 every field has a default. `tape` supports two remote sync backends — use
 whichever fits, or mix both in the same config.
 
+| | Option 1: Iroh P2P (`iroh://`) | Option 2: S3 / R2 bucket |
+| --- | --- | --- |
+| **Infrastructure** | None (just a shared ticket) | S3 / R2 / B2 / MinIO bucket + keys |
+| **Online requirement** | Needs overlapping uptime between peers (or an always-on VM/Mac mini) | Fully async (bucket is always online) |
+| **Access revocation** | Ticket is a read/write bearer secret — mint a new ticket to rotate | Rotate IAM / bucket credentials |
+| **CI (`--rules-only`)** | Not ideal (needs an online peer) | Built for stateless CI pulls |
+| **Transport** | Direct QUIC + public Iroh relays for NAT fallback (E2E encrypted) | HTTPS to your bucket |
+
+### How remotes work (both backends)
+
+- `author_id` and `machine_id` default to your username and hostname; set them
+  at the top of `~/.config/tape/config.toml` if you want custom labels.
+- **`kind = "personal"`**: syncs all repos (unless filtered with `repos`) and
+  includes full transcripts by default (`sync_transcripts = true`).
+- **`kind = "team"`**: only syncs repos matching `repos` (e.g.
+  `["github.com/acme/app"]`), uploads only `--team` or promoted rules by default
+  (`sync_transcripts = false`), and **scrubs API keys, tokens, and private keys**
+  from every row before upload. Flip `sync_transcripts = true` only if your team
+  explicitly wants to share scrubbed session transcripts as well.
+- To see the exact `repo_slug` detected for your repos, run:
+  `tape sql "SELECT DISTINCT repo_slug FROM sessions"`
+
+---
+
 ### Option 1: Infrastructure-less P2P sync (Iroh)
 
-Best for syncing across your own machines or a small team (~10 people) with
-**zero cloud accounts, buckets, or IAM keys**. Powered by
-[Iroh](https://iroh.computer) (`iroh-docs` + `iroh-blobs` + `iroh-gossip`) with
-QUIC hole-punching, relay fallback, and end-to-end encryption.
+Best for syncing across your own machines (when at least one is usually awake,
+e.g. a Mac mini or VM) or a small team (~10 people) with **zero cloud accounts,
+buckets, or IAM keys**. Powered by [Iroh](https://iroh.computer)
+(`iroh-docs` + `iroh-blobs` + `iroh-gossip`).
 
-1. On one machine, mint a shared document ticket:
+1. **Mint a ticket** on one machine (this prints the full `iroh://...` URI —
+   treat it like a secret, as it grants read/write access to that doc):
 
 ```sh
 tape remote init-iroh
 ```
 
-2. Add the printed `iroh://...` endpoint to `~/.config/tape/config.toml` on
-   every machine or teammate's laptop:
+2. **Add the remote** to `~/.config/tape/config.toml` on each machine (paste the
+   printed `iroh://...` string as-is, without adding a second `iroh://`):
 
 ```toml
-[remotes.team]
-kind = "team" # or "personal" to sync all transcripts
-endpoint = "iroh://<ticket>"
-repos = ["*my-repo"]
-sync_transcripts = true
+author_id = "alice"
+machine_id = "macbook"
+
+[remotes.acme-app]
+kind = "team"
+endpoint = "iroh://<printed-ticket>"
+repos = ["github.com/acme/app"]
+sync_transcripts = false   # set true to also share scrubbed transcripts
 ```
 
-3. Keep peers connected in the background with `tape daemon`:
+3. **Keep peers connected:**
+   - **Quickest way:** If you use `tape mcp`, it automatically starts a
+     background Iroh daemon while your coding agent is open (no extra setup
+     needed).
+   - **Always-on background sync** (recommended for a Mac mini, Linux VM, or
+     syncing when no agent is open): run `tape daemon` as a system service
+     below.
 
-```sh
-tape daemon --interval 30
-```
-
-`tape daemon` listens on a local Unix socket (`<db_dir>/iroh/daemon.sock`) so
-`tape sync` and `tape share` talk to the live node without lock contention, and
-it automatically pulls incoming segments as teammates push them. If you don't run
-a standalone daemon, `tape mcp` automatically starts one in the background while
-your coding agent is open.
+`tape daemon` owns `~/.local/share/tape/iroh/` and listens on
+`~/.local/share/tape/iroh/daemon.sock` so `tape sync`, `tape share`, and
+multiple `tape mcp` instances share the live node without lock contention.
+After editing `~/.config/tape/config.toml` to add a new `iroh://` remote,
+restart `tape daemon` so it joins the new doc.
 
 **Keep `tape daemon` running on macOS (`launchd`):**
 
 ```sh
+TAPE_BIN="$(command -v tape)"
+test -n "$TAPE_BIN" || { echo "tape not found in PATH"; exit 1; }
 mkdir -p ~/Library/LaunchAgents
 cat > ~/Library/LaunchAgents/com.tape.daemon.plist <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -193,10 +226,8 @@ cat > ~/Library/LaunchAgents/com.tape.daemon.plist <<EOF
   <string>com.tape.daemon</string>
   <key>ProgramArguments</key>
   <array>
-    <string>$(which tape)</string>
+    <string>${TAPE_BIN}</string>
     <string>daemon</string>
-    <string>--interval</string>
-    <string>30</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -209,20 +240,24 @@ cat > ~/Library/LaunchAgents/com.tape.daemon.plist <<EOF
 </dict>
 </plist>
 EOF
-launchctl load ~/Library/LaunchAgents/com.tape.daemon.plist
+launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/com.tape.daemon.plist 2>/dev/null || true
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.tape.daemon.plist
+launchctl list | grep tape
 ```
 
 **Keep `tape daemon` running on Linux (`systemd --user`):**
 
 ```sh
+TAPE_BIN="$(command -v tape)"
+test -n "$TAPE_BIN" || { echo "tape not found in PATH"; exit 1; }
 mkdir -p ~/.config/systemd/user
-cat > ~/.config/systemd/user/tape-daemon.service <<'EOF'
+cat > ~/.config/systemd/user/tape-daemon.service <<EOF
 [Unit]
 Description=Tape Iroh P2P Sync Daemon
 After=network-online.target
 
 [Service]
-ExecStart=%h/.local/bin/tape daemon --interval 30
+ExecStart=${TAPE_BIN} daemon
 Restart=always
 RestartSec=5
 
@@ -231,30 +266,46 @@ WantedBy=default.target
 EOF
 systemctl --user daemon-reload
 systemctl --user enable --now tape-daemon.service
+systemctl --user status tape-daemon.service --no-pager
 # Optional: keep running after logout on headless VMs
 loginctl enable-linger "$USER"
 ```
 
-**Invite a teammate to sync one repository:**
+#### Invite a teammate to sync one repository
 
-1. Mint a dedicated team ticket on your machine (`tape remote init-iroh`) so you
-   keep team data separate from your personal mesh, and add it to your own
-   `~/.config/tape/config.toml` with `kind = "team"`.
-2. Send the printed `iroh://...` ticket to your colleague (e.g. via Slack or
-   1Password) along with the prompt below (they can paste it directly into their
-   coding agent):
+1. On your machine, mint a **dedicated team ticket** (`tape remote init-iroh`)
+   so team data stays separate from your personal mesh.
+2. Add it to your own `~/.config/tape/config.toml` as `[remotes.<repo-name>]`
+   with `kind = "team"`, and make sure your `tape daemon` is running (restart it
+   after editing `config.toml`).
+3. Send the `iroh://...` ticket over a private channel (e.g. 1Password or DM —
+   it grants read/write access) along with this prompt for your colleague (or
+   their coding agent):
 
 ```text
-Install tape from https://github.com/butttons/tape/releases/latest (or `cargo install --git https://github.com/butttons/tape`), add the MCP server `{"command": "tape", "args": ["mcp"]}` to my coding agent, and add this to ~/.config/tape/config.toml:
+Install tape from https://github.com/butttons/tape/releases/latest (or `cargo install --git https://github.com/butttons/tape`).
 
-[remotes.team]
+Install the skill at ~/.agents/skills/tape/SKILL.md from
+https://raw.githubusercontent.com/butttons/tape/main/skills/tape/SKILL.md,
+and add the MCP server `{"command": "tape", "args": ["mcp"]}` to my coding agent.
+
+Add this remote to ~/.config/tape/config.toml:
+
+[remotes.<repo-name>]
 kind = "team"
-endpoint = "iroh://<ticket>"
-repos = ["*<repo-name>"]
-sync_transcripts = true
+endpoint = "iroh://<printed-ticket>"
+repos = ["github.com/<org>/<repo-name>"]
+sync_transcripts = false
 
-Then run `tape sync` and set up `tape daemon` in the background (launchd on macOS or systemd --user on Linux, see https://github.com/butttons/tape#option-1-infrastructure-less-p2p-sync-iroh).
+Run `tape sync`, and set up `tape daemon` in the background (launchd on macOS or
+systemd --user on Linux — see https://github.com/butttons/tape#option-1-infrastructure-less-p2p-sync-iroh).
 ```
+
+To verify it worked: pin a test team rule on your machine
+(`tape pin "hello mesh" --team --repo github.com/<org>/<repo-name> && tape sync`),
+then have your colleague run `tape notes`.
+
+---
 
 ### Option 2: S3 / R2 object storage
 
@@ -283,20 +334,18 @@ repos = ["github.com/acme/*"]
 sync_transcripts = false
 ```
 
-- A `personal` remote takes every repo and syncs transcripts. A `team` remote
-  takes only repos matching `repos` and uploads only `--team` or promoted rules,
-  so transcripts stay on disk unless you opt in or run `tape share`.
-- Credentials are literals or `env:VAR` names; a missing variable is an error,
-  never an empty key. Any S3-compatible endpoint works.
-- Every row pushed to a team remote (both Iroh and S3) is scrubbed of API keys,
-  tokens and private key material first.
+Credentials are literals or `env:VAR` names; a missing variable is an error,
+never an empty key. Any S3-compatible endpoint works.
 
-Pull only the team rules in CI and ask what applies to the diff:
+Pull only the team rules in CI (pass `--config` if your CI generates or checks
+in a minimal team-only `config.toml`) and ask what applies to the diff:
 
 ```sh
 tape sync --rules-only
 files=$(git diff --name-only origin/main)
-tape context --files $files
+if [ -n "$files" ]; then
+  tape context --files $files
+fi
 ```
 
 Add `--json` for parseable output; `--rules-only --push` publishes new rules.
