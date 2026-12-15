@@ -235,8 +235,27 @@ pub enum Command {
         stdin: bool,
     },
 
+    /// Manage sync remotes.
+    Remote {
+        #[command(subcommand)]
+        command: RemoteCommand,
+    },
+
+    /// Run the background Iroh P2P sync daemon.
+    Daemon {
+        /// Periodic sync interval in seconds.
+        #[arg(long, default_value_t = 30)]
+        interval: u64,
+    },
+
     /// Start the stdio MCP server for coding agents.
     Mcp,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RemoteCommand {
+    /// Create a new Iroh P2P document namespace and print its shareable `iroh://` endpoint.
+    InitIroh,
 }
 
 #[derive(Debug, Subcommand)]
@@ -670,6 +689,52 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
                     stats.tool_calls_added,
                     stats.edges_added
                 );
+            }
+        }
+
+        Command::Remote { command } => match command {
+            RemoteCommand::InitIroh => {
+                #[cfg(feature = "iroh")]
+                {
+                    let data_dir = sync::iroh_store::default_iroh_dir(&config.db_path);
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .context("building tokio runtime for iroh init")?;
+                    let endpoint = runtime.block_on(async {
+                        #[cfg(unix)]
+                        if let Some(ep) =
+                            sync::daemon::DaemonClient::try_init_doc(&data_dir).await?
+                        {
+                            return Ok(ep);
+                        }
+                        sync::iroh_store::IrohStore::init_doc(&data_dir).await
+                    })?;
+                    if json {
+                        println!("{}", format::to_json(&json!({ "endpoint": endpoint }))?);
+                    } else {
+                        println!("{endpoint}");
+                        eprintln!(
+                            "\nAdd to your config.toml:\n\n[remotes.team]\nkind = \"team\"\nendpoint = \"{endpoint}\""
+                        );
+                    }
+                }
+                #[cfg(not(feature = "iroh"))]
+                {
+                    bail!("tape-cli was built without the `iroh` feature");
+                }
+            }
+        },
+
+        Command::Daemon { interval } => {
+            #[cfg(all(feature = "iroh", unix))]
+            {
+                sync::daemon::run_daemon(config, *interval)?;
+            }
+            #[cfg(not(all(feature = "iroh", unix)))]
+            {
+                let _ = interval;
+                bail!("tape daemon requires Unix and the `iroh` Cargo feature");
             }
         }
 

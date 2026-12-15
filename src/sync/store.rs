@@ -16,7 +16,7 @@
 //! When a remote relies on `broker_url` for temporary credentials, the broker
 //! values are read from the environment.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -29,15 +29,29 @@ use object_store::ObjectStore;
 
 use crate::config::{Config, RemoteConfig};
 
+#[cfg(all(feature = "iroh", unix))]
+use super::daemon::DaemonClient;
+#[cfg(feature = "iroh")]
+use super::iroh_store::{default_iroh_dir, IrohStore};
+
 /// Environment variables a credential broker is expected to export.
 pub const BROKER_ACCESS_KEY_ENV: &str = "TAPE_BROKER_ACCESS_KEY_ID";
 pub const BROKER_SECRET_KEY_ENV: &str = "TAPE_BROKER_SECRET_ACCESS_KEY";
 pub const BROKER_SESSION_TOKEN_ENV: &str = "TAPE_BROKER_SESSION_TOKEN";
 
-/// A remote object store bound to one prefix.
+#[derive(Clone)]
+enum StoreBackend {
+    ObjectStore(Arc<dyn ObjectStore>),
+    #[cfg(feature = "iroh")]
+    Iroh(Arc<IrohStore>),
+    #[cfg(all(feature = "iroh", unix))]
+    IrohDaemon(DaemonClient),
+}
+
+/// A remote object store (or Iroh doc) bound to one prefix.
 #[derive(Clone)]
 pub struct StoreClient {
-    store: Arc<dyn ObjectStore>,
+    backend: StoreBackend,
     base_prefix: String,
 }
 
@@ -50,10 +64,45 @@ impl std::fmt::Debug for StoreClient {
 }
 
 impl StoreClient {
+    /// Connect to `remote`, supporting both object stores (`s3`, `file://`,
+    /// `memory://`) and P2P Iroh documents (`iroh://<ticket>`).
+    pub async fn connect(remote: &RemoteConfig, db_path: &Path) -> Result<Self> {
+        let endpoint = remote.endpoint.as_deref().unwrap_or("").trim();
+        if endpoint.starts_with("iroh://") {
+            #[cfg(feature = "iroh")]
+            {
+                let base_prefix = normalize_prefix(remote.prefix.as_deref().unwrap_or(""));
+                let data_dir = default_iroh_dir(db_path);
+                #[cfg(unix)]
+                if let Some(daemon) = DaemonClient::try_connect(&data_dir, endpoint).await? {
+                    return Ok(Self {
+                        backend: StoreBackend::IrohDaemon(daemon),
+                        base_prefix,
+                    });
+                }
+                let iroh = IrohStore::connect(&data_dir, endpoint).await?;
+                return Ok(Self {
+                    backend: StoreBackend::Iroh(Arc::new(iroh)),
+                    base_prefix,
+                });
+            }
+            #[cfg(not(feature = "iroh"))]
+            {
+                let _ = db_path;
+                bail!("iroh:// remotes require building tape-cli with the `iroh` Cargo feature");
+            }
+        }
+        Self::from_remote(remote)
+    }
+
     /// Build a client for `remote`.
     pub fn from_remote(remote: &RemoteConfig) -> Result<Self> {
         let base_prefix = normalize_prefix(remote.prefix.as_deref().unwrap_or(""));
         let endpoint = remote.endpoint.as_deref().unwrap_or("").trim();
+
+        if endpoint.starts_with("iroh://") {
+            bail!("iroh:// remotes must be opened with StoreClient::connect");
+        }
 
         if let Some(root) = endpoint.strip_prefix("file://") {
             let mut dir = PathBuf::from(root);
@@ -66,14 +115,14 @@ impl StoreClient {
             let store = LocalFileSystem::new_with_prefix(&dir)
                 .with_context(|| format!("opening local object store at {}", dir.display()))?;
             return Ok(Self {
-                store: Arc::new(store),
+                backend: StoreBackend::ObjectStore(Arc::new(store)),
                 base_prefix,
             });
         }
 
         if endpoint.starts_with("memory://") {
             return Ok(Self {
-                store: Arc::new(InMemory::new()),
+                backend: StoreBackend::ObjectStore(Arc::new(InMemory::new())),
                 base_prefix,
             });
         }
@@ -142,9 +191,23 @@ impl StoreClient {
             .build()
             .with_context(|| format!("building S3 client for bucket {}", remote.bucket))?;
         Ok(Self {
-            store: Arc::new(store),
+            backend: StoreBackend::ObjectStore(Arc::new(store)),
             base_prefix,
         })
+    }
+
+    /// Gracefully shut down any background networking (no-op for object stores).
+    pub async fn shutdown(self) -> Result<()> {
+        match self.backend {
+            StoreBackend::ObjectStore(_) => Ok(()),
+            #[cfg(all(feature = "iroh", unix))]
+            StoreBackend::IrohDaemon(_) => Ok(()),
+            #[cfg(feature = "iroh")]
+            StoreBackend::Iroh(iroh) => match Arc::try_unwrap(iroh) {
+                Ok(iroh) => iroh.shutdown().await,
+                Err(_) => Ok(()),
+            },
+        }
     }
 
     /// Normalized prefix this client is bound to (no leading/trailing `/`).
@@ -154,27 +217,54 @@ impl StoreClient {
 
     /// Upload `data` at `rel_key` (relative to the base prefix).
     pub async fn put_bytes(&self, rel_key: &str, data: Vec<u8>) -> Result<()> {
-        let path = self.object_path(rel_key)?;
-        self.store
-            .put(&path, data.into())
-            .await
-            .with_context(|| format!("uploading object {}", path.as_ref()))?;
-        Ok(())
+        match &self.backend {
+            StoreBackend::ObjectStore(store) => {
+                let path = self.object_path(rel_key)?;
+                store
+                    .put(&path, data.into())
+                    .await
+                    .with_context(|| format!("uploading object {}", path.as_ref()))?;
+                Ok(())
+            }
+            #[cfg(feature = "iroh")]
+            StoreBackend::Iroh(iroh) => {
+                let key = join_key(&self.base_prefix, rel_key);
+                iroh.put_bytes(&key, data).await
+            }
+            #[cfg(all(feature = "iroh", unix))]
+            StoreBackend::IrohDaemon(daemon) => {
+                let key = join_key(&self.base_prefix, rel_key);
+                daemon.put_bytes(&key, data).await
+            }
+        }
     }
 
     /// Download the object at `rel_key` (relative to the base prefix).
     pub async fn get_bytes(&self, rel_key: &str) -> Result<Vec<u8>> {
-        let path = self.object_path(rel_key)?;
-        let result = self
-            .store
-            .get(&path)
-            .await
-            .with_context(|| format!("downloading object {}", path.as_ref()))?;
-        let bytes = result
-            .bytes()
-            .await
-            .with_context(|| format!("reading object {}", path.as_ref()))?;
-        Ok(bytes.to_vec())
+        match &self.backend {
+            StoreBackend::ObjectStore(store) => {
+                let path = self.object_path(rel_key)?;
+                let result = store
+                    .get(&path)
+                    .await
+                    .with_context(|| format!("downloading object {}", path.as_ref()))?;
+                let bytes = result
+                    .bytes()
+                    .await
+                    .with_context(|| format!("reading object {}", path.as_ref()))?;
+                Ok(bytes.to_vec())
+            }
+            #[cfg(feature = "iroh")]
+            StoreBackend::Iroh(iroh) => {
+                let key = join_key(&self.base_prefix, rel_key);
+                iroh.get_bytes(&key).await
+            }
+            #[cfg(all(feature = "iroh", unix))]
+            StoreBackend::IrohDaemon(daemon) => {
+                let key = join_key(&self.base_prefix, rel_key);
+                daemon.get_bytes(&key).await
+            }
+        }
     }
 
     /// List object keys under `rel_prefix`, sorted lexicographically.
@@ -182,26 +272,56 @@ impl StoreClient {
     /// Returned keys are relative to the base prefix, matching the keys
     /// accepted by [`Self::put_bytes`] and [`Self::get_bytes`].
     pub async fn list_keys(&self, rel_prefix: &str) -> Result<Vec<String>> {
-        let prefix = if rel_prefix.trim_matches('/').is_empty() {
-            None
-        } else {
-            Some(self.object_path(rel_prefix)?)
-        };
+        match &self.backend {
+            StoreBackend::ObjectStore(store) => {
+                let prefix = if rel_prefix.trim_matches('/').is_empty() {
+                    None
+                } else {
+                    Some(self.object_path(rel_prefix)?)
+                };
 
-        let mut stream = self.store.list(prefix.as_ref());
-        let mut keys = Vec::new();
-        while let Some(meta) = stream.try_next().await? {
-            let full = meta.location.to_string();
-            let relative = if self.base_prefix.is_empty() {
-                full
-            } else {
-                let needle = format!("{}/", self.base_prefix);
-                full.strip_prefix(&needle).unwrap_or(&full).to_string()
-            };
-            keys.push(relative);
+                let mut stream = store.list(prefix.as_ref());
+                let mut keys = Vec::new();
+                while let Some(meta) = stream.try_next().await? {
+                    let full = meta.location.to_string();
+                    let relative = self.strip_base_prefix(full);
+                    keys.push(relative);
+                }
+                keys.sort();
+                Ok(keys)
+            }
+            #[cfg(feature = "iroh")]
+            StoreBackend::Iroh(iroh) => {
+                let prefix = join_key(&self.base_prefix, rel_prefix);
+                let full_keys = iroh.list_keys(&prefix).await?;
+                let mut keys: Vec<String> = full_keys
+                    .into_iter()
+                    .map(|full| self.strip_base_prefix(full))
+                    .collect();
+                keys.sort();
+                Ok(keys)
+            }
+            #[cfg(all(feature = "iroh", unix))]
+            StoreBackend::IrohDaemon(daemon) => {
+                let prefix = join_key(&self.base_prefix, rel_prefix);
+                let full_keys = daemon.list_keys(&prefix).await?;
+                let mut keys: Vec<String> = full_keys
+                    .into_iter()
+                    .map(|full| self.strip_base_prefix(full))
+                    .collect();
+                keys.sort();
+                Ok(keys)
+            }
         }
-        keys.sort();
-        Ok(keys)
+    }
+
+    fn strip_base_prefix(&self, full: String) -> String {
+        if self.base_prefix.is_empty() {
+            full
+        } else {
+            let needle = format!("{}/", self.base_prefix);
+            full.strip_prefix(&needle).unwrap_or(&full).to_string()
+        }
     }
 
     fn object_path(&self, rel_key: &str) -> Result<ObjectPath> {

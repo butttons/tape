@@ -54,10 +54,84 @@ save durable rules.";
 // ---------------------------------------------------------------------------
 
 /// Serve MCP on the process stdio handles.
+///
+/// If any `iroh://` remote is configured and no standalone `tape daemon` is
+/// already running, this also starts a background Iroh sync daemon for the
+/// lifetime of the MCP session so teammates stay connected while agents run.
 pub fn serve(config: &Config, default_no_sync: bool) -> Result<()> {
+    #[cfg(all(feature = "iroh", unix))]
+    let _bg_daemon = maybe_spawn_iroh_daemon(config);
+
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     serve_io(stdin.lock(), stdout.lock(), config, default_no_sync)
+}
+
+#[cfg(all(feature = "iroh", unix))]
+struct BackgroundDaemonGuard {
+    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(all(feature = "iroh", unix))]
+impl Drop for BackgroundDaemonGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(all(feature = "iroh", unix))]
+fn maybe_spawn_iroh_daemon(config: &Config) -> Option<BackgroundDaemonGuard> {
+    let has_iroh = config.remotes.values().any(|r| {
+        r.endpoint
+            .as_deref()
+            .map(|ep| ep.trim().starts_with("iroh://"))
+            .unwrap_or(false)
+    });
+    if !has_iroh {
+        return None;
+    }
+
+    let cfg = config.clone();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let thread = std::thread::Builder::new()
+        .name("tape-iroh-daemon".to_string())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async move {
+                if sync::daemon::is_daemon_running(&cfg.db_path).await {
+                    return;
+                }
+                let interval =
+                    std::time::Duration::from_secs(sync::daemon::DEFAULT_SYNC_INTERVAL_SECS);
+                match sync::daemon::start_daemon(cfg, interval).await {
+                    Ok(daemon) => {
+                        let _ = stop_rx.await;
+                        let _ = daemon.shutdown().await;
+                    }
+                    Err(err) => {
+                        eprintln!("tape mcp: background iroh daemon not started: {err:#}");
+                    }
+                }
+            });
+        })
+        .ok()?;
+
+    Some(BackgroundDaemonGuard {
+        stop_tx: Some(stop_tx),
+        thread: Some(thread),
+    })
 }
 
 /// Serve MCP on an arbitrary reader / writer pair.

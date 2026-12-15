@@ -30,6 +30,10 @@ use crate::db::{
     Db, EdgeRow, MessageRow, NoteRow, PullCursor, PushCursor, SessionRow, ToolCallRow,
 };
 
+#[cfg(all(feature = "iroh", unix))]
+pub mod daemon;
+#[cfg(feature = "iroh")]
+pub mod iroh_store;
 pub mod scrub;
 pub mod store;
 
@@ -128,7 +132,7 @@ pub fn run_remote_sync(
             ..Default::default()
         };
         runtime.block_on(async {
-            let store = StoreClient::from_remote(remote)?;
+            let store = StoreClient::connect(remote, &config.db_path).await?;
             let mut sync = RemoteSync {
                 db,
                 config,
@@ -138,14 +142,19 @@ pub fn run_remote_sync(
                 store,
                 report: &mut report,
             };
-            if push {
-                sync.push_rules().await?;
-                sync.push_transcripts().await?;
+            let res = async {
+                if push {
+                    sync.push_rules().await?;
+                    sync.push_transcripts().await?;
+                }
+                if pull {
+                    sync.pull().await?;
+                }
+                Ok::<(), anyhow::Error>(())
             }
-            if pull {
-                sync.pull().await?;
-            }
-            Ok::<(), anyhow::Error>(())
+            .await;
+            let _ = sync.store.shutdown().await;
+            res
         })?;
         reports.push(report);
     }
@@ -212,12 +221,14 @@ pub fn share_session(
         .enable_all()
         .build()
         .context("building tokio runtime for share")?;
-    let store = StoreClient::from_remote(remote)?;
     runtime.block_on(async {
-        store
+        let store = StoreClient::connect(remote, &config.db_path).await?;
+        let res = store
             .put_bytes(&key, payload)
             .await
-            .with_context(|| format!("sharing session '{}' to {key}", session.id))
+            .with_context(|| format!("sharing session '{}' to {key}", session.id));
+        let _ = store.shutdown().await;
+        res
     })?;
 
     Ok(RemoteSyncReport {
