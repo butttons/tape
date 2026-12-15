@@ -7,6 +7,20 @@ and lets you pin rules that get injected into future sessions and PR reviews.
 One Rust binary, one SQLite file, and optional sync across machines and
 teammates — either **infrastructure-less P2P via Iroh** or an **S3 / R2 bucket**.
 
+## Why use tape
+
+- **Many harnesses, many machines:** Jump between Pi, Claude Code, Codex,
+  Antigravity, OpenCode, and others across your laptop, Mac mini, and remote
+  Linux VMs — `tape` unifies every session into one searchable local database
+  and syncs them across your devices.
+- **Know how your colleagues work in a repo:** Connect a repo to a team remote
+  (zero-infra Iroh P2P or an S3/R2 bucket) so you and your agents can share
+  durable rules — and, when opted in, scrubbed session transcripts — to see how
+  teammates debugged, deployed, and navigated the codebase.
+- **Rules that stick:** Pin gotchas, deploy commands, and review conventions
+  once (`tape pin`) so future agent sessions and CI diffs automatically pull the
+  right rules for the files in play.
+
 ## Let your agent set it up
 
 Paste this into your coding agent:
