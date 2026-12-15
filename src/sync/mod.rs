@@ -761,10 +761,17 @@ async fn pull_prefix(
             if key.as_str() <= last.as_str() {
                 continue;
             }
-            let data = store
-                .get_bytes(&key)
-                .await
-                .with_context(|| format!("downloading segment {key}"))?;
+            let data = match store.get_bytes(&key).await {
+                Ok(data) => data,
+                Err(err) => {
+                    // In P2P (iroh://) remotes, a peer's metadata entry can arrive
+                    // before its blob is available locally. Leave this stream's
+                    // cursor untouched so it retries later, and continue pulling
+                    // other streams.
+                    eprintln!("tape sync: skipping unavailable segment {key}: {err:#}");
+                    break;
+                }
+            };
             let records = decode_segment(&data)?;
             let applied = apply_records(db, &records)?;
             report.pulled_segments += 1;
