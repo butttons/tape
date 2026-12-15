@@ -168,8 +168,7 @@ repos = ["*my-repo"]
 sync_transcripts = true
 ```
 
-3. Keep peers connected in the background with `tape daemon` (e.g. via
-   `launchd` on macOS or `systemd --user` on Linux):
+3. Keep peers connected in the background with `tape daemon`:
 
 ```sh
 tape daemon --interval 30
@@ -180,6 +179,61 @@ tape daemon --interval 30
 it automatically pulls incoming segments as teammates push them. If you don't run
 a standalone daemon, `tape mcp` automatically starts one in the background while
 your coding agent is open.
+
+**Keep `tape daemon` running on macOS (`launchd`):**
+
+```sh
+mkdir -p ~/Library/LaunchAgents
+cat > ~/Library/LaunchAgents/com.tape.daemon.plist <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.tape.daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$(which tape)</string>
+    <string>daemon</string>
+    <string>--interval</string>
+    <string>30</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/tmp/tape-daemon.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/tape-daemon.err</string>
+</dict>
+</plist>
+EOF
+launchctl load ~/Library/LaunchAgents/com.tape.daemon.plist
+```
+
+**Keep `tape daemon` running on Linux (`systemd --user`):**
+
+```sh
+mkdir -p ~/.config/systemd/user
+cat > ~/.config/systemd/user/tape-daemon.service <<'EOF'
+[Unit]
+Description=Tape Iroh P2P Sync Daemon
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/tape daemon --interval 30
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+EOF
+systemctl --user daemon-reload
+systemctl --user enable --now tape-daemon.service
+# Optional: keep running after logout on headless VMs
+loginctl enable-linger "$USER"
+```
 
 ### Option 2: S3 / R2 object storage
 
