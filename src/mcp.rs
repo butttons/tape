@@ -7,13 +7,18 @@
 //! diagnostics go to stderr. Every response is followed by a flush so clients
 //! that read line-by-line never wait on a buffer.
 //!
-//! The 12 tools mirror the CLI: `tape_context`, `tape_search`, `tape_get`,
-//! `tape_list`, `tape_pin`, `tape_supersede`, `tape_unpin`, `tape_promote`,
-//! `tape_notes`, `tape_sql`, `tape_sync`, `tape_link`.
+//! The server exposes:
+//!   * 12 tools mirroring the CLI: `tape_context`, `tape_search`, `tape_get`,
+//!     `tape_list`, `tape_pin`, `tape_supersede`, `tape_unpin`, `tape_promote`,
+//!     `tape_notes`, `tape_sql`, `tape_sync`, `tape_link`.
+//!   * 4 prompts: `tape_recall`, `tape_pin_rule`, `tape_session_recap`,
+//!     `tape_review_rules`.
+//!   * 4 read-only resources: `tape://guide`, `tape://rules`,
+//!     `tape://sessions`, `tape://stats`.
 //!
 //! Error policy (MCP spec):
-//!   * framing / method problems -> JSON-RPC errors (`-32700`, `-32601`,
-//!     `-32602`),
+//!   * framing / method / prompt / unknown-resource problems -> JSON-RPC
+//!     errors (`-32700`, `-32600`, `-32601`, `-32602`, `-32002`, `-32603`),
 //!   * tool argument and execution failures -> a **successful** JSON-RPC
 //!     response whose result carries `"isError": true`, so the model can read
 //!     the message and retry instead of the client treating it as transport
@@ -22,8 +27,12 @@
 //! Read tools run the local incremental ingest first (the same
 //! `adapters::sync_local_all` the CLI runs) unless the server was started with
 //! `tape --no-sync mcp` or the call passes `"no_sync": true`.
+//!
+//! Resource reads (`resources/read`) intentionally skip auto-sync and open the
+//! database strictly read-only (`Db::open_read_only`), so reading a resource is
+//! always fast, deterministic, and never writes to disk or creates a missing DB.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
@@ -47,7 +56,9 @@ pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 /// One-line instructions attached to `initialize`.
 const INSTRUCTIONS: &str = "Local-first memory for coding agents. Call tape_context at \
 session start or before editing files, tape_search to recall past sessions, and tape_pin to \
-save durable rules.";
+save durable rules. Use prompts (tape_recall, tape_pin_rule, tape_session_recap, \
+tape_review_rules) and read-only resources (tape://guide, tape://rules, tape://sessions, \
+tape://stats) as needed.";
 
 // ---------------------------------------------------------------------------
 // Transport
@@ -206,6 +217,10 @@ fn handle_request(request: &Value, config: &Config, default_no_sync: bool) -> Op
         "ping" => Some(success(id, json!({}))),
         "tools/list" => Some(success(id, json!({ "tools": tool_definitions() }))),
         "tools/call" => Some(handle_tool_call(id, &params, config, default_no_sync)),
+        "prompts/list" => Some(success(id, json!({ "prompts": prompt_definitions() }))),
+        "prompts/get" => Some(handle_prompt_get(id, &params)),
+        "resources/list" => Some(success(id, json!({ "resources": resource_definitions() }))),
+        "resources/read" => Some(handle_resource_read(id, &params, config)),
         other => Some(error_response(
             id,
             -32601,
@@ -218,7 +233,11 @@ fn initialize_result(params: &Value) -> Value {
     let requested = params.get("protocolVersion").and_then(Value::as_str);
     json!({
         "protocolVersion": requested.unwrap_or(DEFAULT_PROTOCOL_VERSION),
-        "capabilities": { "tools": {} },
+        "capabilities": {
+            "tools": {},
+            "prompts": {},
+            "resources": {},
+        },
         "serverInfo": {
             "name": "tape",
             "version": env!("CARGO_PKG_VERSION"),
@@ -1056,6 +1075,641 @@ fn tool_definitions() -> Value {
 }
 
 // ---------------------------------------------------------------------------
+// Prompts
+// ---------------------------------------------------------------------------
+
+const PROMPT_RECALL: &str = "tape_recall";
+const PROMPT_PIN_RULE: &str = "tape_pin_rule";
+const PROMPT_SESSION_RECAP: &str = "tape_session_recap";
+const PROMPT_REVIEW_RULES: &str = "tape_review_rules";
+
+fn prompt_definitions() -> Value {
+    json!([
+        {
+            "name": PROMPT_RECALL,
+            "title": "Recall Context",
+            "description": "Pull applicable pinned rules and relevant past session history before editing files or answering a question.",
+            "arguments": [
+                {
+                    "name": "files",
+                    "description": "Comma- or space-separated file paths in play (filters glob-scoped rules).",
+                    "required": false
+                },
+                {
+                    "name": "tools",
+                    "description": "Comma- or space-separated tool names available this turn (filters tool-scoped rules).",
+                    "required": false
+                },
+                {
+                    "name": "query",
+                    "description": "Topic, error message, or keyword to search in past sessions.",
+                    "required": false
+                },
+                {
+                    "name": "repo",
+                    "description": "Repository slug (defaults to the current directory's repo).",
+                    "required": false
+                }
+            ]
+        },
+        {
+            "name": PROMPT_PIN_RULE,
+            "title": "Pin Durable Rule",
+            "description": "Capture a durable convention, gotcha, or invariant using tape_pin with proper scope discipline.",
+            "arguments": [
+                {
+                    "name": "rule",
+                    "description": "The durable rule to remember (imperative, one sentence).",
+                    "required": true
+                },
+                {
+                    "name": "globs",
+                    "description": "Comma-separated glob patterns (e.g. wrangler.toml, src/**/*.rs).",
+                    "required": false
+                },
+                {
+                    "name": "tools",
+                    "description": "Comma-separated tool names (e.g. bash).",
+                    "required": false
+                },
+                {
+                    "name": "repo",
+                    "description": "Repository slug (defaults to current repo; ignored when global is true).",
+                    "required": false
+                },
+                {
+                    "name": "global",
+                    "description": "Set to 'true' to pin globally across all repositories.",
+                    "required": false
+                },
+                {
+                    "name": "team",
+                    "description": "Set to 'true' to create at team scope (syncs to team remotes).",
+                    "required": false
+                },
+                {
+                    "name": "from",
+                    "description": "Message id or prefix the rule was learned from.",
+                    "required": false
+                }
+            ]
+        },
+        {
+            "name": PROMPT_SESSION_RECAP,
+            "title": "Session Recap & Handoff",
+            "description": "Summarize a past coding session tree or search session history for a topic to build a concise handoff.",
+            "arguments": [
+                {
+                    "name": "session_id",
+                    "description": "Root or child session id (or unique prefix) to inspect.",
+                    "required": false
+                },
+                {
+                    "name": "query",
+                    "description": "Topic or keyword to locate matching sessions when no session_id is known.",
+                    "required": false
+                },
+                {
+                    "name": "repo",
+                    "description": "Repository slug to narrow the search or listing.",
+                    "required": false
+                }
+            ]
+        },
+        {
+            "name": PROMPT_REVIEW_RULES,
+            "title": "Review Active Rules",
+            "description": "Audit active pinned rules for staleness, duplicates, missing scopes, or rules ready to promote to team scope.",
+            "arguments": [
+                {
+                    "name": "repo",
+                    "description": "Repository slug to audit (omit to review all active rules plus global rules).",
+                    "required": false
+                },
+                {
+                    "name": "focus",
+                    "description": "Optional area, file path, or concern to focus the review on.",
+                    "required": false
+                }
+            ]
+        }
+    ])
+}
+
+fn handle_prompt_get(id: Value, params: &Value) -> Value {
+    let Some(object) = params.as_object() else {
+        return error_response(
+            id,
+            -32602,
+            "invalid params: prompts/get needs an object with 'name'",
+        );
+    };
+    let Some(name) = object.get("name").and_then(Value::as_str) else {
+        return error_response(
+            id,
+            -32602,
+            "invalid params: prompts/get needs a string 'name'",
+        );
+    };
+    let arguments = match object.get("arguments") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => {
+            return error_response(
+                id,
+                -32602,
+                "invalid params: 'arguments' must be a JSON object",
+            )
+        }
+    };
+
+    match build_prompt(name, &arguments) {
+        Ok((description, text)) => success(
+            id,
+            json!({
+                "description": description,
+                "messages": [{
+                    "role": "user",
+                    "content": { "type": "text", "text": text },
+                }],
+            }),
+        ),
+        Err(message) => error_response(id, -32602, &message),
+    }
+}
+
+fn prompt_arg<'a>(
+    args: &'a Map<String, Value>,
+    key: &str,
+) -> std::result::Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed))
+            }
+        }
+        Some(_) => Err(format!(
+            "invalid params: prompt argument '{key}' must be a string"
+        )),
+    }
+}
+
+fn require_prompt_arg<'a>(
+    args: &'a Map<String, Value>,
+    prompt: &str,
+    key: &str,
+) -> std::result::Result<&'a str, String> {
+    prompt_arg(args, key)?.ok_or_else(|| {
+        format!("invalid params: missing required argument '{key}' for prompt '{prompt}'")
+    })
+}
+
+fn split_list_arg(raw: &str) -> Vec<&str> {
+    raw.split([',', ' ', '\n', '\t'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+fn build_prompt(
+    name: &str,
+    args: &Map<String, Value>,
+) -> std::result::Result<(&'static str, String), String> {
+    match name {
+        PROMPT_RECALL => {
+            let files = prompt_arg(args, "files")?;
+            let tools = prompt_arg(args, "tools")?;
+            let query = prompt_arg(args, "query")?;
+            let repo = prompt_arg(args, "repo")?;
+
+            let mut ctx_params = Vec::new();
+            if let Some(repo) = repo {
+                ctx_params.push(format!("repo: {repo:?}"));
+            }
+            if let Some(files) = files {
+                let items = split_list_arg(files);
+                ctx_params.push(format!("files: {items:?}"));
+            }
+            if let Some(tools) = tools {
+                let items = split_list_arg(tools);
+                ctx_params.push(format!("tools: {items:?}"));
+            }
+            if let Some(query) = query {
+                ctx_params.push(format!("query: {query:?}"));
+            }
+
+            let mut lines = vec![
+                "Before making edits or answering, recall relevant context from tape:".to_string(),
+                if ctx_params.is_empty() {
+                    "1. Call `tape_context` (pass `files`/`tools` once known).".to_string()
+                } else {
+                    format!("1. Call `tape_context` with {}.", ctx_params.join(", "))
+                },
+            ];
+            if let Some(query) = query {
+                lines.push(format!(
+                    "2. Call `tape_search` for {query:?}{} (set `tools: true` if checking command output or errors), then inspect the most relevant hits with `tape_get` (`around: 4`).",
+                    repo.map(|r| format!(" (repo: {r:?})")).unwrap_or_default()
+                ));
+            } else {
+                lines.push(
+                    "2. If you need deeper history on any match, call `tape_search` (add `no_sync: true` for rapid follow-ups) and `tape_get` (`around: 4`)."
+                        .to_string(),
+                );
+            }
+            lines.push(
+                "3. Summarize: (a) applicable pinned rules with their scopes and ids, (b) relevant past decisions or debugging sessions, and (c) concrete cautions before editing."
+                    .to_string(),
+            );
+            Ok((
+                "Pull applicable pinned rules and relevant past session history before editing files or answering a question.",
+                lines.join("\n"),
+            ))
+        }
+        PROMPT_PIN_RULE => {
+            let rule = require_prompt_arg(args, PROMPT_PIN_RULE, "rule")?;
+            let globs = prompt_arg(args, "globs")?;
+            let tools = prompt_arg(args, "tools")?;
+            let repo = prompt_arg(args, "repo")?;
+            let global = prompt_arg(args, "global")?;
+            let team = prompt_arg(args, "team")?;
+            let from = prompt_arg(args, "from")?;
+
+            let is_global = matches!(global, Some("true" | "1" | "yes"));
+            let is_team = matches!(team, Some("true" | "1" | "yes"));
+
+            let mut pin_params = vec![format!("content: {rule:?}")];
+            if let Some(globs) = globs {
+                let items = split_list_arg(globs);
+                pin_params.push(format!("globs: {items:?}"));
+            }
+            if let Some(tools) = tools {
+                let items = split_list_arg(tools);
+                pin_params.push(format!("tools: {items:?}"));
+            }
+            if is_global {
+                pin_params.push("global: true".to_string());
+            } else if let Some(repo) = repo {
+                pin_params.push(format!("repo: {repo:?}"));
+            }
+            if is_team {
+                pin_params.push("team: true".to_string());
+            }
+            if let Some(from) = from {
+                pin_params.push(format!("from: {from:?}"));
+            }
+
+            let mut lines = vec![
+                "Pin this durable rule in tape with proper scope discipline:".to_string(),
+                format!("Rule: {rule}"),
+                "1. Confirm it is a durable invariant (deploy command, generated file, forbidden API, review convention) — do not pin transient task state.".to_string(),
+                format!(
+                    "2. Call `tape_notes`{} first to check for duplicates or conflicting rules. If an existing rule should be replaced, call `tape_supersede` with its `old_id` instead of creating a duplicate.",
+                    if is_global {
+                        String::new()
+                    } else {
+                        repo.map(|r| format!(" (repo: {r:?})")).unwrap_or_default()
+                    }
+                ),
+                format!("3. Otherwise call `tape_pin` with {}.", pin_params.join(", ")),
+            ];
+            if is_team {
+                lines.push(
+                    "4. Because this rule is team-scoped, run `tape_sync` (`rules_only: true`, `push: true`) if you want to publish it to teammates now."
+                        .to_string(),
+                );
+            }
+            lines.push(
+                "Report the resulting note id, scope, and attached glob/tool edges.".to_string(),
+            );
+
+            Ok((
+                "Capture a durable convention, gotcha, or invariant using tape_pin with proper scope discipline.",
+                lines.join("\n"),
+            ))
+        }
+        PROMPT_SESSION_RECAP => {
+            let session_id = prompt_arg(args, "session_id")?;
+            let query = prompt_arg(args, "query")?;
+            let repo = prompt_arg(args, "repo")?;
+
+            let mut lines =
+                vec!["Build a concise session recap and handoff from tape:".to_string()];
+            let mut step = 1;
+            if let Some(session_id) = session_id {
+                lines.push(format!(
+                    "{step}. Call `tape_list` with tree: {session_id:?} to see the root session and any subagent children."
+                ));
+                step += 1;
+                lines.push(format!(
+                    "{step}. Call `tape_get` with id: {session_id:?} (and `around: 3` on key message ids) or `tape_context` with session_id: {session_id:?} to read the transcript."
+                ));
+                step += 1;
+            }
+            if let Some(query) = query {
+                lines.push(format!(
+                    "{step}. Call `tape_search` for {query:?}{} (add `tools: true` if tool outputs matter) and inspect the top hits with `tape_get` (`around: 4`).",
+                    repo.map(|r| format!(" (repo: {r:?})")).unwrap_or_default()
+                ));
+                step += 1;
+            }
+            if session_id.is_none() && query.is_none() {
+                lines.push(format!(
+                    "{step}. Call `tape_list`{} to find the most recent relevant sessions, then inspect the target session with `tape_list` (`tree: <id>`) and `tape_context` (`session_id: <id>`).",
+                    repo.map(|r| format!(" (repo: {r:?})")).unwrap_or_default()
+                ));
+                step += 1;
+            }
+            lines.push(format!(
+                "{step}. Summarize: goal, key decisions and fixes, files/commits touched (note any session to link via `tape_link`), open follow-ups, and any durable rules worth pinning."
+            ));
+
+            Ok((
+                "Summarize a past coding session tree or search session history for a topic to build a concise handoff.",
+                lines.join("\n"),
+            ))
+        }
+        PROMPT_REVIEW_RULES => {
+            let repo = prompt_arg(args, "repo")?;
+            let focus = prompt_arg(args, "focus")?;
+
+            let mut lines = vec![
+                "Audit active pinned rules in tape:".to_string(),
+                format!(
+                    "1. Call `tape_notes`{} to list every active rule with its full id, scope, repo, glob, and tool edges.",
+                    repo.map(|r| format!(" (repo: {r:?})")).unwrap_or_default()
+                ),
+            ];
+            if let Some(focus) = focus {
+                lines.push(format!(
+                    "2. Focus your review on {focus:?}, and call `tape_context` or `tape_search` if you need evidence from recent sessions."
+                ));
+            } else {
+                lines.push(
+                    "2. Check each rule for staleness, duplicates, conflicts, missing glob/tool scopes, or personal rules that should be promoted to team scope."
+                        .to_string(),
+                );
+            }
+            lines.push(
+                "3. Recommend concrete actions using append-only commands: `tape_supersede` (replaces text, inherits edges unless new globs/tools are passed), `tape_unpin` (tombstones stale rules), or `tape_promote` (personal -> team, then `tape_sync` with `rules_only: true`, `push: true`)."
+                    .to_string(),
+            );
+            lines.push("4. Ask before mutating rules unless the user explicitly asked to apply changes now.".to_string());
+
+            Ok((
+                "Audit active pinned rules for staleness, duplicates, missing scopes, or rules ready to promote to team scope.",
+                lines.join("\n"),
+            ))
+        }
+        other => Err(format!("invalid params: unknown prompt: {other}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resources
+// ---------------------------------------------------------------------------
+
+const RESOURCE_GUIDE_URI: &str = "tape://guide";
+const RESOURCE_RULES_URI: &str = "tape://rules";
+const RESOURCE_SESSIONS_URI: &str = "tape://sessions";
+const RESOURCE_STATS_URI: &str = "tape://stats";
+
+const RECENT_SESSIONS_LIMIT: usize = 25;
+
+const TAPE_GUIDE: &str = r#"# tape MCP Guide
+
+`tape` is local-first memory for coding agents: searchable transcripts from
+supported harnesses plus append-only pinned rules (personal or team scoped).
+
+## Tools (12)
+
+- **Context & recall:** `tape_context`, `tape_search`, `tape_get`, `tape_list`
+- **Rules (append-only):** `tape_pin`, `tape_supersede`, `tape_unpin`, `tape_promote`, `tape_notes`
+- **Analytics, sync & links:** `tape_sql` (read-only), `tape_sync`, `tape_link`
+
+Read tools run a local transcript ingest first unless the server was started
+with `tape --no-sync mcp` or the call passes `"no_sync": true`. Use
+`"no_sync": true` when rapid-firing several queries back to back.
+
+## Prompts (4)
+
+- `tape_recall` — pull applicable rules and past history before editing (`files`, `tools`, `query`, `repo`).
+- `tape_pin_rule` — pin a durable invariant with scope discipline (`rule` required; `globs`, `tools`, `repo`, `global`, `team`, `from`).
+- `tape_session_recap` — summarize a session tree or topic history (`session_id`, `query`, `repo`).
+- `tape_review_rules` — audit active rules for staleness, duplicates, or promotion (`repo`, `focus`).
+
+## Resources (4, strictly read-only, no auto-sync)
+
+- `tape://guide` — this guide (`text/markdown`).
+- `tape://rules` — all active rules and scope edges (`text/plain`).
+- `tape://sessions` — up to 25 most recent root sessions (`text/plain`).
+- `tape://stats` — local DB counts, harnesses, and repos (`application/json`, no credentials).
+
+## Rules workflow
+
+- Pin invariants (deploy commands, generated files, forbidden APIs, review conventions), not transient task state.
+- Rules with no scope edges always apply; glob/tool edges restrict matching during `tape_context`.
+- History is append-only: `tape_supersede`, `tape_promote`, and `tape_unpin` write a new note that hides the old one.
+- After pinning or promoting a team rule, publish with `tape_sync` (`rules_only: true`, `push: true`).
+
+## Read-only SQL schema
+
+Tables/views for `tape_sql`: `sessions`, `messages`, `tool_calls` (JSONB `args`),
+`notes`, `edges`, and `active_notes`. Writes are refused.
+"#;
+
+fn resource_definitions() -> Value {
+    json!([
+        {
+            "uri": RESOURCE_GUIDE_URI,
+            "name": "tape-guide",
+            "title": "Tape Agent Guide",
+            "description": "Concise reference for tape MCP tools, prompts, resources, scopes, and daily agent workflows.",
+            "mimeType": "text/markdown"
+        },
+        {
+            "uri": RESOURCE_RULES_URI,
+            "name": "active-rules",
+            "title": "Active Rules",
+            "description": "All active (non-tombstoned, non-superseded) pinned rules and their scope edges from the local tape DB (read-only, no auto-sync).",
+            "mimeType": "text/plain"
+        },
+        {
+            "uri": RESOURCE_SESSIONS_URI,
+            "name": "recent-sessions",
+            "title": "Recent Sessions",
+            "description": "Up to 25 most recent top-level coding sessions recorded in the local tape DB (read-only, no auto-sync).",
+            "mimeType": "text/plain"
+        },
+        {
+            "uri": RESOURCE_STATS_URI,
+            "name": "db-stats",
+            "title": "Database Stats",
+            "description": "Read-only summary counts (sessions, messages, tool calls, active rules, edges, harnesses, repos) from the local tape DB (no auto-sync, no credentials).",
+            "mimeType": "application/json"
+        }
+    ])
+}
+
+fn handle_resource_read(id: Value, params: &Value, config: &Config) -> Value {
+    let Some(object) = params.as_object() else {
+        return error_response(
+            id,
+            -32602,
+            "invalid params: resources/read needs an object with 'uri'",
+        );
+    };
+    let Some(uri) = object.get("uri").and_then(Value::as_str) else {
+        return error_response(
+            id,
+            -32602,
+            "invalid params: resources/read needs a string 'uri'",
+        );
+    };
+
+    match read_resource(uri, config) {
+        Ok((mime_type, text)) => success(
+            id,
+            json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": mime_type,
+                    "text": text,
+                }],
+            }),
+        ),
+        Err((code, message)) => error_response(id, code, &message),
+    }
+}
+
+/// Read one resource without running local ingest or mutating the database.
+///
+/// Missing database files return empty read-only snapshots rather than creating
+/// a DB file on disk; unreadable/corrupt DB files return JSON-RPC `-32603`.
+fn read_resource(
+    uri: &str,
+    config: &Config,
+) -> std::result::Result<(&'static str, String), (i64, String)> {
+    match uri {
+        RESOURCE_GUIDE_URI => Ok(("text/markdown", TAPE_GUIDE.to_string())),
+        RESOURCE_RULES_URI => read_rules_resource(config)
+            .map(|text| ("text/plain", text))
+            .map_err(|err| (-32603, format!("failed to read {uri}: {err:#}"))),
+        RESOURCE_SESSIONS_URI => read_sessions_resource(config)
+            .map(|text| ("text/plain", text))
+            .map_err(|err| (-32603, format!("failed to read {uri}: {err:#}"))),
+        RESOURCE_STATS_URI => read_stats_resource(config)
+            .map(|text| ("application/json", text))
+            .map_err(|err| (-32603, format!("failed to read {uri}: {err:#}"))),
+        other => Err((-32002, format!("resource not found: {other}"))),
+    }
+}
+
+fn read_rules_resource(config: &Config) -> Result<String> {
+    if !config.db_path.exists() {
+        return Ok("no notes (database not initialized)".to_string());
+    }
+    let db = Db::open_read_only(&config.db_path)?;
+    let notes = db.list_active_notes(None)?;
+    let mut edges_by_note: HashMap<String, Vec<EdgeRow>> = HashMap::new();
+    for note in &notes {
+        edges_by_note.insert(note.id.clone(), db.get_edges_for_src(&note.id)?);
+    }
+    Ok(format::render_notes(&notes, &edges_by_note))
+}
+
+fn read_sessions_resource(config: &Config) -> Result<String> {
+    if !config.db_path.exists() {
+        return Ok("no sessions (database not initialized)".to_string());
+    }
+    let db = Db::open_read_only(&config.db_path)?;
+    let sessions = db.list_sessions(&ListSessionsFilter {
+        repo: None,
+        harness: None,
+        all: false,
+        tree_session_id: None,
+        limit: Some(RECENT_SESSIONS_LIMIT),
+    })?;
+    Ok(format::render_sessions(&sessions))
+}
+
+fn read_stats_resource(config: &Config) -> Result<String> {
+    if !config.db_path.exists() {
+        return Ok(serde_json::to_string_pretty(&json!({
+            "initialized": false,
+            "author_id": config.author_id,
+            "machine_id": config.machine_id,
+            "sessions": 0,
+            "root_sessions": 0,
+            "messages": 0,
+            "tool_calls": 0,
+            "active_notes": 0,
+            "total_notes": 0,
+            "edges": 0,
+            "harnesses": {},
+            "repos": [],
+        }))?);
+    }
+    let db = Db::open_read_only(&config.db_path)?;
+    let conn = db.conn();
+
+    let count = |sql: &str| -> Result<i64> { Ok(conn.query_row(sql, [], |row| row.get(0))?) };
+
+    let sessions = count("SELECT count(*) FROM sessions")?;
+    let root_sessions = count("SELECT count(*) FROM sessions WHERE parent_session_id IS NULL")?;
+    let messages = count("SELECT count(*) FROM messages")?;
+    let tool_calls = count("SELECT count(*) FROM tool_calls")?;
+    let active_notes = count("SELECT count(*) FROM active_notes")?;
+    let total_notes = count("SELECT count(*) FROM notes")?;
+    let edges = count("SELECT count(*) FROM edges")?;
+
+    let mut harnesses: BTreeMap<String, i64> = BTreeMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT harness, count(*) FROM sessions GROUP BY harness ORDER BY harness")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (name, n) = row?;
+            harnesses.insert(name, n);
+        }
+    }
+
+    let mut repos: Vec<String> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT repo_slug FROM sessions
+             WHERE repo_slug IS NOT NULL AND repo_slug != ''
+             ORDER BY repo_slug",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            repos.push(row?);
+        }
+    }
+
+    Ok(serde_json::to_string_pretty(&json!({
+        "initialized": true,
+        "author_id": config.author_id,
+        "machine_id": config.machine_id,
+        "sessions": sessions,
+        "root_sessions": root_sessions,
+        "messages": messages,
+        "tool_calls": tool_calls,
+        "active_notes": active_notes,
+        "total_notes": total_notes,
+        "edges": edges,
+        "harnesses": harnesses,
+        "repos": repos,
+    }))?)
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1229,7 +1883,14 @@ mod tests {
         assert_eq!(init["jsonrpc"], json!("2.0"));
         assert_eq!(init["id"], json!(1));
         assert_eq!(init["result"]["protocolVersion"], json!("2025-06-18"));
-        assert_eq!(init["result"]["capabilities"], json!({ "tools": {} }));
+        assert_eq!(
+            init["result"]["capabilities"],
+            json!({
+                "tools": {},
+                "prompts": {},
+                "resources": {},
+            })
+        );
         assert_eq!(init["result"]["serverInfo"]["name"], json!("tape"));
         assert_eq!(
             init["result"]["serverInfo"]["version"],
@@ -1721,5 +2382,399 @@ mod tests {
         assert!(summary.contains("[tombstone]"));
         assert_eq!(note.content, "");
         assert_eq!(note.scope, "personal");
+    }
+
+    // -----------------------------------------------------------------------
+    // Prompts
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn prompts_list_exposes_expected_prompts_and_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let responses = run_session(&config, &[request(1, "prompts/list", json!({}))]);
+
+        let prompts = responses[0]["result"]["prompts"].as_array().unwrap();
+        assert_eq!(prompts.len(), 4);
+
+        let mut names: Vec<&str> = prompts
+            .iter()
+            .map(|prompt| prompt["name"].as_str().unwrap())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            vec![
+                "tape_pin_rule",
+                "tape_recall",
+                "tape_review_rules",
+                "tape_session_recap",
+            ]
+        );
+
+        for prompt in prompts {
+            let name = prompt["name"].as_str().unwrap();
+            assert!(
+                prompt["title"].as_str().is_some_and(|t| !t.is_empty()),
+                "{name} needs a title"
+            );
+            assert!(
+                prompt["description"]
+                    .as_str()
+                    .is_some_and(|t| !t.is_empty()),
+                "{name} needs a description"
+            );
+            let args = prompt["arguments"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{name} needs arguments array"));
+            for arg in args {
+                assert!(arg["name"].as_str().is_some_and(|t| !t.is_empty()));
+                assert!(arg["description"].as_str().is_some_and(|t| !t.is_empty()));
+                assert!(arg["required"].is_boolean());
+            }
+        }
+
+        let pin_prompt = prompts
+            .iter()
+            .find(|p| p["name"] == json!("tape_pin_rule"))
+            .unwrap();
+        let rule_arg = pin_prompt["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == json!("rule"))
+            .unwrap();
+        assert_eq!(rule_arg["required"], json!(true));
+    }
+
+    #[test]
+    fn prompts_get_renders_arguments_and_validates_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+
+        let responses = run_session(
+            &config,
+            &[
+                request(
+                    1,
+                    "prompts/get",
+                    json!({
+                        "name": "tape_recall",
+                        "arguments": {
+                            "files": "src/mcp.rs, README.md",
+                            "tools": "bash",
+                            "query": "wrangler deploy",
+                            "repo": REPO
+                        }
+                    }),
+                ),
+                request(
+                    2,
+                    "prompts/get",
+                    json!({
+                        "name": "tape_pin_rule",
+                        "arguments": {
+                            "rule": "Use wrangler deploy instead of raw API calls",
+                            "globs": "wrangler.toml, src/**/*.ts",
+                            "tools": "bash",
+                            "team": "true",
+                            "repo": REPO
+                        }
+                    }),
+                ),
+                request(
+                    3,
+                    "prompts/get",
+                    json!({
+                        "name": "tape_session_recap",
+                        "arguments": { "session_id": "s1", "query": "wrangler" }
+                    }),
+                ),
+                request(4, "prompts/get", json!({ "name": "tape_review_rules" })),
+                // Missing required argument -> -32602
+                request(
+                    5,
+                    "prompts/get",
+                    json!({ "name": "tape_pin_rule", "arguments": {} }),
+                ),
+                // Blank required argument -> -32602
+                request(
+                    6,
+                    "prompts/get",
+                    json!({ "name": "tape_pin_rule", "arguments": { "rule": "   " } }),
+                ),
+                // Unknown prompt -> -32602
+                request(7, "prompts/get", json!({ "name": "no_such_prompt" })),
+                // Non-string argument value -> -32602
+                request(
+                    8,
+                    "prompts/get",
+                    json!({ "name": "tape_recall", "arguments": { "query": 123 } }),
+                ),
+                // Bad envelope -> -32602
+                request(9, "prompts/get", json!({})),
+                request(
+                    10,
+                    "prompts/get",
+                    json!({ "name": "tape_recall", "arguments": ["bad"] }),
+                ),
+            ],
+        );
+
+        let recall_text = responses[0]["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(responses[0]["result"]["messages"][0]["role"], json!("user"));
+        assert_eq!(
+            responses[0]["result"]["messages"][0]["content"]["type"],
+            json!("text")
+        );
+        assert!(responses[0]["result"]["description"].as_str().is_some());
+        assert!(recall_text.contains("tape_context"), "{recall_text}");
+        assert!(recall_text.contains("src/mcp.rs"), "{recall_text}");
+        assert!(recall_text.contains("README.md"), "{recall_text}");
+        assert!(recall_text.contains("wrangler deploy"), "{recall_text}");
+        assert!(recall_text.contains(REPO), "{recall_text}");
+
+        let pin_text = responses[1]["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(pin_text.contains("tape_pin"), "{pin_text}");
+        assert!(pin_text.contains("tape_supersede"), "{pin_text}");
+        assert!(pin_text.contains("wrangler.toml"), "{pin_text}");
+        assert!(pin_text.contains("team: true"), "{pin_text}");
+        assert!(pin_text.contains("rules_only: true"), "{pin_text}");
+
+        let recap_text = responses[2]["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(recap_text.contains("tape_list"), "{recap_text}");
+        assert!(recap_text.contains("tree: \"s1\""), "{recap_text}");
+        assert!(recap_text.contains("tape_search"), "{recap_text}");
+
+        let review_text = responses[3]["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(review_text.contains("tape_notes"), "{review_text}");
+        assert!(review_text.contains("tape_supersede"), "{review_text}");
+        assert!(review_text.contains("tape_unpin"), "{review_text}");
+        assert!(review_text.contains("tape_promote"), "{review_text}");
+
+        assert_eq!(responses[4]["error"]["code"], json!(-32602));
+        assert!(responses[4]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("rule"));
+        assert_eq!(responses[5]["error"]["code"], json!(-32602));
+        assert!(responses[5]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("rule"));
+        assert_eq!(responses[6]["error"]["code"], json!(-32602));
+        assert!(responses[6]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no_such_prompt"));
+        assert_eq!(responses[7]["error"]["code"], json!(-32602));
+        assert!(responses[7]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("must be a string"));
+        assert_eq!(responses[8]["error"]["code"], json!(-32602));
+        assert_eq!(responses[9]["error"]["code"], json!(-32602));
+    }
+
+    // -----------------------------------------------------------------------
+    // Resources
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn resources_list_exposes_expected_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let responses = run_session(&config, &[request(1, "resources/list", json!({}))]);
+
+        let resources = responses[0]["result"]["resources"].as_array().unwrap();
+        assert_eq!(resources.len(), 4);
+
+        let mut uris: Vec<&str> = resources
+            .iter()
+            .map(|r| r["uri"].as_str().unwrap())
+            .collect();
+        uris.sort_unstable();
+        assert_eq!(
+            uris,
+            vec![
+                "tape://guide",
+                "tape://rules",
+                "tape://sessions",
+                "tape://stats",
+            ]
+        );
+
+        for resource in resources {
+            let uri = resource["uri"].as_str().unwrap();
+            assert!(
+                resource["name"].as_str().is_some_and(|t| !t.is_empty()),
+                "{uri} needs a name"
+            );
+            assert!(
+                resource["title"].as_str().is_some_and(|t| !t.is_empty()),
+                "{uri} needs a title"
+            );
+            assert!(
+                resource["description"]
+                    .as_str()
+                    .is_some_and(|t| !t.is_empty()),
+                "{uri} needs a description"
+            );
+            assert!(
+                resource["mimeType"].as_str().is_some_and(|t| !t.is_empty()),
+                "{uri} needs a mimeType"
+            );
+        }
+    }
+
+    #[test]
+    fn resources_read_returns_guide_and_live_db_data_without_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path());
+        config.remotes.insert(
+            "secret-remote".to_string(),
+            crate::config::RemoteConfig {
+                endpoint: Some("iroh://super-secret-ticket".to_string()),
+                access_key_id: Some("AKIA_SECRET_TEST".to_string()),
+                secret_access_key: Some("SUPER_SECRET_KEY".to_string()),
+                ..Default::default()
+            },
+        );
+        seed_session(&config);
+
+        // Pin a rule so tape://rules and tape://stats see live data.
+        let _ = run_session(
+            &config,
+            &[tool_call(
+                1,
+                "tape_pin",
+                json!({
+                    "content": "always check wrangler tail",
+                    "globs": ["wrangler.toml"],
+                    "repo": REPO,
+                }),
+            )],
+        );
+
+        let responses = run_session(
+            &config,
+            &[
+                request(1, "resources/read", json!({ "uri": "tape://guide" })),
+                request(2, "resources/read", json!({ "uri": "tape://rules" })),
+                request(3, "resources/read", json!({ "uri": "tape://sessions" })),
+                request(4, "resources/read", json!({ "uri": "tape://stats" })),
+                request(5, "resources/read", json!({ "uri": "tape://nope" })),
+                request(6, "resources/read", json!({})),
+            ],
+        );
+
+        let guide = &responses[0]["result"]["contents"][0];
+        assert_eq!(guide["uri"], json!("tape://guide"));
+        assert_eq!(guide["mimeType"], json!("text/markdown"));
+        let guide_text = guide["text"].as_str().unwrap();
+        assert!(guide_text.contains("tape_context"));
+        assert!(guide_text.contains("tape_recall"));
+        assert!(guide_text.contains("tape://rules"));
+
+        let rules = &responses[1]["result"]["contents"][0];
+        assert_eq!(rules["uri"], json!("tape://rules"));
+        assert_eq!(rules["mimeType"], json!("text/plain"));
+        let rules_text = rules["text"].as_str().unwrap();
+        assert!(rules_text.contains("always check wrangler tail"));
+        assert!(rules_text.contains("[glob: wrangler.toml]"));
+
+        let sessions = &responses[2]["result"]["contents"][0];
+        assert_eq!(sessions["uri"], json!("tape://sessions"));
+        assert_eq!(sessions["mimeType"], json!("text/plain"));
+        let sessions_text = sessions["text"].as_str().unwrap();
+        assert!(sessions_text.contains(REPO));
+        assert!(sessions_text.contains("pi"));
+
+        let stats = &responses[3]["result"]["contents"][0];
+        assert_eq!(stats["uri"], json!("tape://stats"));
+        assert_eq!(stats["mimeType"], json!("application/json"));
+        let stats_text = stats["text"].as_str().unwrap();
+        assert!(!stats_text.contains("super-secret-ticket"));
+        assert!(!stats_text.contains("AKIA_SECRET_TEST"));
+        assert!(!stats_text.contains("SUPER_SECRET_KEY"));
+        let parsed: Value = serde_json::from_str(stats_text).unwrap();
+        assert_eq!(parsed["initialized"], json!(true));
+        assert_eq!(parsed["sessions"], json!(1));
+        assert_eq!(parsed["root_sessions"], json!(1));
+        assert_eq!(parsed["messages"], json!(2));
+        assert_eq!(parsed["active_notes"], json!(1));
+        assert_eq!(parsed["edges"], json!(1));
+        assert_eq!(parsed["harnesses"]["pi"], json!(1));
+        assert_eq!(parsed["repos"], json!([REPO]));
+
+        // Unknown URI -> -32002
+        assert_eq!(responses[4]["error"]["code"], json!(-32002));
+        assert!(responses[4]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("tape://nope"));
+
+        // Bad params -> -32602
+        assert_eq!(responses[5]["error"]["code"], json!(-32602));
+    }
+
+    #[test]
+    fn resources_read_handles_missing_and_corrupt_db_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        assert!(!config.db_path.exists());
+
+        // Missing DB: returns empty snapshots and never creates the DB file.
+        let responses = run_session(
+            &config,
+            &[
+                request(1, "resources/read", json!({ "uri": "tape://rules" })),
+                request(2, "resources/read", json!({ "uri": "tape://sessions" })),
+                request(3, "resources/read", json!({ "uri": "tape://stats" })),
+            ],
+        );
+        assert!(responses[0]["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not initialized"));
+        assert!(responses[1]["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not initialized"));
+        let stats: Value = serde_json::from_str(
+            responses[2]["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stats["initialized"], json!(false));
+        assert_eq!(stats["sessions"], json!(0));
+        assert!(
+            !config.db_path.exists(),
+            "resources/read must never create a database file"
+        );
+
+        // Corrupt DB: returns -32603 JSON-RPC error without panicking or corrupting stdout.
+        std::fs::write(&config.db_path, b"not a sqlite database").unwrap();
+        let responses = run_session(
+            &config,
+            &[
+                request(1, "resources/read", json!({ "uri": "tape://rules" })),
+                request(2, "resources/read", json!({ "uri": "tape://sessions" })),
+                request(3, "resources/read", json!({ "uri": "tape://stats" })),
+            ],
+        );
+        for response in &responses {
+            assert_eq!(response["error"]["code"], json!(-32603), "{response}");
+            assert!(response.get("result").is_none());
+        }
     }
 }

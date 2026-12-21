@@ -37,12 +37,24 @@ shell quoting):
 `tape_supersede`, `tape_unpin`, `tape_promote`, `tape_notes`, `tape_sql`,
 `tape_sync`, `tape_link`
 
+The MCP server also exposes:
+
+- **Prompts:** `tape_recall` (recall rules + history before editing),
+  `tape_pin_rule` (pin a durable rule with scope checks; requires `rule`),
+  `tape_session_recap` (handoff summary for a session tree or topic), and
+  `tape_review_rules` (audit active rules for staleness/promotion).
+- **Resources (read-only, no auto-sync, no credentials):** `tape://guide`
+  (`text/markdown`), `tape://rules` (`text/plain` active rules + edges),
+  `tape://sessions` (`text/plain` up to 25 recent root sessions), and
+  `tape://stats` (`application/json` DB counts, harnesses, and repos).
+
 In a shell, use the CLI: `tape context`, `tape search`, `tape get`,
 `tape list`, `tape pin`, `tape supersede`, `tape unpin`, `tape promote`,
 `tape notes`, `tape sql`, `tape sync`, `tape link`, `tape ingest`.
 
 Read commands run a local transcript ingest first. Add `--no-sync` (CLI) or
-`"no_sync": true` (MCP) when rapid-firing several queries back to back.
+`"no_sync": true` (MCP tools) when rapid-firing several queries back to back.
+MCP resource reads skip auto-sync and open the DB strictly read-only.
 
 ## Recipes
 

@@ -131,6 +131,16 @@ Twelve tools: `tape_context`, `tape_search`, `tape_get`, `tape_list`,
 `tape_sql`, `tape_sync`, `tape_link`. Start the server as `tape --no-sync mcp`
 if agent calls should not trigger local transcript ingest.
 
+Four prompts: `tape_recall` (pull rules and past history before editing),
+`tape_pin_rule` (capture a durable rule with scope discipline),
+`tape_session_recap` (summarize a session tree or topic history), and
+`tape_review_rules` (audit active rules for staleness, duplicates, or promotion).
+
+Four read-only resources (no auto-sync, no credentials): `tape://guide`
+(`text/markdown` agent guide), `tape://rules` (`text/plain` active rules and
+scope edges), `tape://sessions` (`text/plain` up to 25 recent root sessions),
+and `tape://stats` (`application/json` local DB counts, harnesses, and repos).
+
 ### Skill
 
 `skills/tape/SKILL.md` tells an agent when and how to use `tape`. Install it
