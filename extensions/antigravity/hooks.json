@@ -3,7 +3,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "/bin/sh -c 'TAPE=$(command -v tape 2>/dev/null || ([ -x \"$HOME/.cargo/bin/tape\" ] && echo \"$HOME/.cargo/bin/tape\") || ([ -x \"$HOME/.local/bin/tape\" ] && echo \"$HOME/.local/bin/tape\")); if [ -n \"$TAPE\" ]; then (\"$TAPE\" sync --local </dev/null >/dev/null 2>&1 &); fi; printf \"%s\\n\" \"{}\"'",
+        "command": "/bin/sh -c 'TAPE=$(command -v tape 2>/dev/null || ([ -x \"$HOME/.cargo/bin/tape\" ] && echo \"$HOME/.cargo/bin/tape\") || ([ -x \"$HOME/.local/bin/tape\" ] && echo \"$HOME/.local/bin/tape\")); if [ -n \"$TAPE\" ]; then (\"$TAPE\" sync --local </dev/null >/dev/null 2>&1 &); OUT=$(\"$TAPE\" context --hook antigravity --no-sync 2>/dev/null || true); if [ -n \"$OUT\" ]; then printf \"%s\\n\" \"$OUT\"; exit 0; fi; fi; printf \"%s\\n\" \"{}\"'",
         "timeout": 5
       }
     ]

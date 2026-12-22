@@ -14,7 +14,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::context::ContextReport;
+use crate::context::{ContextReport, MatchedRule};
 use crate::db::{EdgeRow, NoteRow, SearchHit, SessionRow, KIND_MESSAGE, KIND_NOTE, KIND_TOOL_CALL};
 
 /// Edge relation for a glob a rule applies to.
@@ -267,6 +267,36 @@ fn push_tree_line<'a>(
             push_tree_line(kid, depth + 1, children, seen, out);
         }
     }
+}
+
+/// Render matched rules as a compact, bounded bullet list for SessionStart hooks.
+///
+/// Returns an empty string when there are no matching rules or `max_rules == 0`.
+pub fn render_hook_rules(rules: &[MatchedRule], max_rules: usize) -> String {
+    if rules.is_empty() || max_rules == 0 {
+        return String::new();
+    }
+    let mut lines = Vec::with_capacity(rules.len().min(max_rules) + 2);
+    lines.push("Pinned rules (tape):".to_string());
+    for rule in rules.iter().take(max_rules) {
+        let mut line = format!("- [{}]", rule.note.scope);
+        if !rule.globs.is_empty() {
+            line.push_str(&format!(" [glob: {}]", rule.globs.join(", ")));
+        }
+        if !rule.tools.is_empty() {
+            line.push_str(&format!(" [tool: {}]", rule.tools.join(", ")));
+        }
+        line.push(' ');
+        line.push_str(&one_line(&rule.note.content, 240));
+        lines.push(line);
+    }
+    if rules.len() > max_rules {
+        lines.push(format!(
+            "- ... ({} more; run `tape notes`)",
+            rules.len() - max_rules
+        ));
+    }
+    lines.join("\n")
 }
 
 /// Render the matched rules of a [`ContextReport`], one line per rule.

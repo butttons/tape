@@ -185,12 +185,18 @@ pub enum Command {
         /// Focus on matching history (FTS).
         #[arg(long)]
         query: Option<String>,
-        /// Maximum number of sessions / hits.
+        /// Maximum number of sessions / hits (or rules with --hook / --rules-only).
         #[arg(long, default_value_t = 20)]
         limit: usize,
         /// Include tool calls from the focused session.
         #[arg(long)]
         include_tools: bool,
+        /// Only emit matching active pinned rules (skip sessions/queries).
+        #[arg(long)]
+        rules_only: bool,
+        /// Fast, fail-safe session-start hook output format.
+        #[arg(long, value_enum, value_name = "FORMAT")]
+        hook: Option<context::HookFormat>,
     },
 
     /// Ingest local transcripts and/or sync with remotes.
@@ -566,7 +572,50 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
             query,
             limit,
             include_tools,
+            rules_only,
+            hook,
         } => {
+            if let Some(hook_format) = hook {
+                let empty = context::format_hook_output(&[], *hook_format, *limit);
+                if !config.db_path.exists() {
+                    if !empty.is_empty() {
+                        println!("{empty}");
+                    }
+                    return Ok(());
+                }
+                let Ok(db) = Db::open(&config.db_path) else {
+                    if !empty.is_empty() {
+                        println!("{empty}");
+                    }
+                    return Ok(());
+                };
+                let cwd = cwd.clone().or_else(|| std::env::current_dir().ok());
+                let Ok(report) = context::resolve_context(
+                    &db,
+                    &ContextOptions {
+                        repo: repo.clone(),
+                        session_id: None,
+                        query: None,
+                        limit: *limit,
+                        include_tools: false,
+                        cwd,
+                        files: files.clone(),
+                        tools: tools.clone(),
+                        rules_only: true,
+                    },
+                ) else {
+                    if !empty.is_empty() {
+                        println!("{empty}");
+                    }
+                    return Ok(());
+                };
+                let out = context::format_hook_output(&report.rules, *hook_format, *limit);
+                if !out.is_empty() {
+                    println!("{out}");
+                }
+                return Ok(());
+            }
+
             let db = open_db(config, no_sync)?;
             let cwd = cwd.clone().or_else(|| std::env::current_dir().ok());
             let report = context::resolve_context(
@@ -580,6 +629,7 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
                     cwd,
                     files: files.clone(),
                     tools: tools.clone(),
+                    rules_only: *rules_only,
                 },
             )?;
             if json {
@@ -1474,6 +1524,8 @@ mod tests {
                 query: None,
                 limit: 10,
                 include_tools: false,
+                rules_only: false,
+                hook: None,
             },
         )
         .unwrap();
@@ -1759,6 +1811,8 @@ mod tests {
                 query,
                 limit,
                 include_tools,
+                rules_only,
+                hook,
             } => {
                 assert_eq!(cwd.as_deref(), Some(Path::new("/tmp/x")));
                 assert_eq!(files, vec!["a.rs", "b.rs"]);
@@ -1768,6 +1822,8 @@ mod tests {
                 assert_eq!(query.as_deref(), Some("deploy"));
                 assert_eq!(limit, 5);
                 assert!(include_tools);
+                assert!(!rules_only);
+                assert!(hook.is_none());
             }
             other => panic!("unexpected command: {other:?}"),
         }

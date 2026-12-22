@@ -5,8 +5,10 @@ read command or MCP tool. To keep `memory.db` up to date automatically at
 session boundaries—without running on every turn or blocking your agent—install
 the extension or hook for each harness you use.
 
-Every hook below spawns `tape sync --local` detached in the background (with
-stdin/stdout/stderr closed) and silently no-ops if `tape` is not installed.
+Every hook below injects matching pinned rules once at session start via
+`tape context --hook <plain|antigravity> --no-sync` (empty/fail-safe if no
+rules or `tape` is missing), spawns `tape sync --local` detached in the
+background (stdin/stdout/stderr closed), and silently no-ops on errors.
 
 ## Pi
 
@@ -16,15 +18,17 @@ Copy or symlink [pi/tape-sync.ts](pi/tape-sync.ts) into `~/.pi/agent/extensions/
 ln -sf "$(pwd)/extensions/pi/tape-sync.ts" ~/.pi/agent/extensions/tape-sync.ts
 ```
 
-Triggers once on `session_shutdown`.
+Injects pinned rules once per session on `before_agent_start` and triggers
+background indexing on `session_shutdown`.
 
 ## Claude Code
 
-Merge the `SessionEnd` hook entry from
+Merge the `SessionStart` and `SessionEnd` hook entries from
 [claude-code/hooks.json](claude-code/hooks.json) into `~/.claude/settings.json`
 under `"hooks"`.
 
-Triggers once on `SessionEnd`.
+Injects pinned rules on `SessionStart` (plain stdout) and indexes in the
+background on `SessionEnd`.
 
 ## Antigravity (AGY)
 
@@ -32,9 +36,9 @@ Merge the `"tape-sync"` entry from
 [antigravity/hooks.json](antigravity/hooks.json) into `~/.gemini/config/hooks.json`
 (or a workspace `.agents/hooks.json`).
 
-Antigravity does not currently expose a `SessionEnd` hook, so this triggers
-once on `SessionStart` (indexing prior sessions in the background) and emits
-`{}`.
+On `SessionStart`, triggers `tape sync --local` in the background and prints
+`{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}` (or `{}` when no
+rules match).
 
 ## Other Harnesses (Generic Instructions)
 

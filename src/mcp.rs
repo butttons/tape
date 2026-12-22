@@ -442,6 +442,7 @@ fn tool_context(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Resu
             cwd,
             files: args.string_list("files")?,
             tools: args.string_list("tools")?,
+            rules_only: false,
         },
     )?;
 

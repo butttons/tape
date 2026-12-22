@@ -43,6 +43,41 @@ pub struct ContextOptions {
     pub files: Vec<String>,
     /// Tools available for this turn. Filters tool-scoped rules.
     pub tools: Vec<String>,
+    /// Skip session listings / query hits and only emit matching active rules.
+    pub rules_only: bool,
+}
+
+/// Output format for `--hook` session-start context injection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum HookFormat {
+    /// Plain text block (empty stdout when there are no matching rules).
+    Plain,
+    /// Antigravity `SessionStart` JSON (`{"injectSteps":[...]}` or `{}`).
+    Antigravity,
+}
+
+/// Format matched rules for a session-start hook.
+pub fn format_hook_output(rules: &[MatchedRule], format: HookFormat, max_rules: usize) -> String {
+    let text = format::render_hook_rules(rules, max_rules);
+    match format {
+        HookFormat::Plain => text,
+        HookFormat::Antigravity => {
+            if text.is_empty() {
+                "{}".to_string()
+            } else {
+                serde_json::json!({
+                    "injectSteps": [
+                        {
+                            "systemMessage": {
+                                "systemMessage": text
+                            }
+                        }
+                    ]
+                })
+                .to_string()
+            }
+        }
+    }
 }
 
 /// One active note plus the edges that made it match.
@@ -93,7 +128,9 @@ pub fn resolve_context(db: &Db, opts: &ContextOptions) -> Result<ContextReport> 
     };
     let mut blocks: Vec<String> = Vec::new();
 
-    if let Some(session_id) = opts.session_id.as_deref() {
+    if opts.rules_only {
+        // Skip session/query blocks entirely for fast rule-only context injection.
+    } else if let Some(session_id) = opts.session_id.as_deref() {
         let mut block = String::new();
         match db.get_by_id(session_id, 0)? {
             Some(result) => {
@@ -688,5 +725,65 @@ mod tests {
             report.text,
             build(&db, &context_opts(&["src/main.rs"], &["bash"])).unwrap()
         );
+    }
+
+    #[test]
+    fn rules_only_skips_sessions_and_respects_repo_scope() {
+        let db = Db::open_in_memory().unwrap();
+        seed(&db);
+        make_note(&db, "global", "global rule", "team", None);
+        make_note(
+            &db,
+            "other",
+            "other repo rule",
+            "personal",
+            Some("github.com/acme/other"),
+        );
+
+        let report = resolve_context(
+            &db,
+            &ContextOptions {
+                repo: Some(REPO.to_string()),
+                rules_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(report.sessions.is_empty());
+        assert!(has_rule(&report, "n1"));
+        assert!(has_rule(&report, "global"));
+        assert!(!has_rule(&report, "other"));
+    }
+
+    #[test]
+    fn hook_output_empty_and_bounded_formats() {
+        let empty_plain = format_hook_output(&[], HookFormat::Plain, 20);
+        assert!(empty_plain.is_empty());
+        let empty_agy = format_hook_output(&[], HookFormat::Antigravity, 20);
+        assert_eq!(empty_agy, "{}");
+
+        let db = Db::open_in_memory().unwrap();
+        seed_rules(&db);
+        let report = resolve_context(
+            &db,
+            &ContextOptions {
+                repo: Some(REPO.to_string()),
+                rules_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(report.rules.len() >= 3);
+
+        let plain = format_hook_output(&report.rules, HookFormat::Plain, 2);
+        assert!(plain.starts_with("Pinned rules (tape):\n- "));
+        assert!(plain.contains("run `tape notes`"));
+
+        let agy = format_hook_output(&report.rules, HookFormat::Antigravity, 2);
+        let parsed: serde_json::Value = serde_json::from_str(&agy).unwrap();
+        let msg = parsed["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert_eq!(msg, plain);
     }
 }
