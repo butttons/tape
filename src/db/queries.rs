@@ -761,6 +761,93 @@ impl Db {
         Ok(())
     }
 
+    pub fn list_pull_cursors(&self, remote_name: &str) -> Result<Vec<PullCursor>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT remote_name, prefix, last_segment_key, updated_at
+             FROM pull_cursors WHERE remote_name = ?1
+             ORDER BY prefix ASC",
+        )?;
+        let rows = stmt.query_map([remote_name], |row| {
+            Ok(PullCursor {
+                remote_name: row.get(0)?,
+                prefix: row.get(1)?,
+                last_segment_key: row.get(2)?,
+                updated_at: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Count local rows authored on `machine_id` for push-status reporting.
+    ///
+    /// Returns `(total, max_rowid, pending)` where `pending` counts rows with
+    /// `rowid > after_rowid`.
+    pub fn count_local_push_status(
+        &self,
+        table: &str,
+        after_rowid: i64,
+        machine_id: &str,
+        scope: Option<&str>,
+    ) -> Result<(i64, i64, i64)> {
+        let (total, max_rowid, pending) = match (table, scope) {
+            ("sessions", _) => self.conn.query_row(
+                "SELECT COUNT(*),
+                        COALESCE(MAX(rowid), 0),
+                        COALESCE(SUM(CASE WHEN rowid > ?2 THEN 1 ELSE 0 END), 0)
+                 FROM sessions WHERE machine_id = ?1",
+                params![machine_id, after_rowid],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?,
+            ("messages", _) => self.conn.query_row(
+                "SELECT COUNT(*),
+                        COALESCE(MAX(rowid), 0),
+                        COALESCE(SUM(CASE WHEN rowid > ?2 THEN 1 ELSE 0 END), 0)
+                 FROM messages WHERE machine_id = ?1",
+                params![machine_id, after_rowid],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?,
+            ("tool_calls", _) => self.conn.query_row(
+                "SELECT COUNT(*),
+                        COALESCE(MAX(rowid), 0),
+                        COALESCE(SUM(CASE WHEN rowid > ?2 THEN 1 ELSE 0 END), 0)
+                 FROM tool_calls WHERE machine_id = ?1",
+                params![machine_id, after_rowid],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?,
+            ("notes", Some(scope)) => self.conn.query_row(
+                "SELECT COUNT(*),
+                        COALESCE(MAX(rowid), 0),
+                        COALESCE(SUM(CASE WHEN rowid > ?3 THEN 1 ELSE 0 END), 0)
+                 FROM notes WHERE machine_id = ?1 AND scope = ?2",
+                params![machine_id, scope, after_rowid],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?,
+            ("notes", None) => self.conn.query_row(
+                "SELECT COUNT(*),
+                        COALESCE(MAX(rowid), 0),
+                        COALESCE(SUM(CASE WHEN rowid > ?2 THEN 1 ELSE 0 END), 0)
+                 FROM notes WHERE machine_id = ?1",
+                params![machine_id, after_rowid],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?,
+            _ => return Err(anyhow!("unsupported table for push status: {table}")),
+        };
+        Ok((total, max_rowid, pending))
+    }
+
+    /// Count all rows in `table` (across all machines).
+    pub fn count_table_rows(&self, table: &str) -> Result<i64> {
+        let sql = match table {
+            "sessions" => "SELECT COUNT(*) FROM sessions",
+            "messages" => "SELECT COUNT(*) FROM messages",
+            "tool_calls" => "SELECT COUNT(*) FROM tool_calls",
+            "notes" => "SELECT COUNT(*) FROM notes",
+            _ => return Err(anyhow!("unsupported table for count: {table}")),
+        };
+        let count: i64 = self.conn.query_row(sql, [], |row| row.get(0))?;
+        Ok(count)
+    }
+
     // -----------------------------------------------------------------------
     // Sync diffs
     // -----------------------------------------------------------------------

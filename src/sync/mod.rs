@@ -36,6 +36,7 @@ pub mod daemon;
 #[cfg(feature = "iroh")]
 pub mod iroh_store;
 pub mod scrub;
+pub mod status;
 pub mod store;
 
 use store::StoreClient;

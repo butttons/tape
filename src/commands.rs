@@ -199,6 +199,16 @@ pub enum Command {
         hook: Option<context::HookFormat>,
     },
 
+    /// Show sync status (outbound push and inbound pull %) across remotes and projects.
+    Status {
+        /// Filter inbound projects by substring (e.g. `zapify`).
+        #[arg(long)]
+        repo: Option<String>,
+        /// Restrict to one remote name.
+        #[arg(long)]
+        remote: Option<String>,
+    },
+
     /// Ingest local transcripts and/or sync with remotes.
     Sync {
         /// Only run local ingest.
@@ -636,6 +646,21 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
                 println!("{}", format::to_json(&report)?);
             } else {
                 println!("{}", report.text);
+            }
+        }
+
+        Command::Status { repo, remote } => {
+            let db = Db::open(&config.db_path)?;
+            let report = sync::status::collect_status(
+                &db,
+                config,
+                repo.as_deref(),
+                remote.as_deref(),
+            )?;
+            if json {
+                println!("{}", format::to_json(&report)?);
+            } else {
+                println!("{}", sync::status::render_status(&report));
             }
         }
 
