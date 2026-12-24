@@ -29,6 +29,7 @@ use crate::config::{Config, RemoteConfig, RemoteKind};
 use crate::db::{
     Db, EdgeRow, MessageRow, NoteRow, PullCursor, PushCursor, SessionRow, ToolCallRow,
 };
+use crate::format::{REL_APPLIES_TO_GLOB, REL_APPLIES_TO_TOOL, REL_LINKED_COMMIT};
 
 #[cfg(all(feature = "iroh", unix))]
 pub mod daemon;
@@ -345,7 +346,7 @@ struct RemoteSync<'a> {
 }
 
 impl RemoteSync<'_> {
-    /// Push notes and edges (team rules) for this remote.
+    /// Push notes and rule-relevant edges (team rules) for this remote.
     async fn push_rules(&mut self) -> Result<()> {
         let scope = match self.remote.kind {
             RemoteKind::Team => Some("team"),
@@ -380,6 +381,12 @@ impl RemoteSync<'_> {
             records.push(SegmentRecord::Note(note));
         }
         for (_, edge) in &edges {
+            // Transcript-derived edges (`touched_file`, `failed_cmd`, ...) are
+            // not rules. Pushing them here made every transcript ingest emit a
+            // new `rules/` segment and flooded peers with rule traffic.
+            if !is_rule_edge(edge) {
+                continue;
+            }
             if repo_scoped && !self.edge_in_scope(edge, &patterns)? {
                 continue;
             }
@@ -757,6 +764,7 @@ async fn pull_prefix(
             .map(|cursor| cursor.last_segment_key)
             .unwrap_or_default();
 
+        let mut behind_missing = false;
         for key in keys {
             if key.as_str() <= last.as_str() {
                 continue;
@@ -765,23 +773,26 @@ async fn pull_prefix(
                 Ok(data) => data,
                 Err(err) => {
                     // In P2P (iroh://) remotes, a peer's metadata entry can arrive
-                    // before its blob is available locally. Leave this stream's
-                    // cursor untouched so it retries later, and continue pulling
-                    // other streams.
-                    eprintln!("tape sync: skipping unavailable segment {key}: {err:#}");
-                    break;
+                    // before its blob is available locally. Keep going so later
+                    // segments are not permanently blocked; the stream cursor
+                    // stays before this gap so the key is retried on the next pass.
+                    eprintln!("tape sync: deferring unavailable segment {key}: {err:#}");
+                    behind_missing = true;
+                    continue;
                 }
             };
             let records = decode_segment(&data)?;
             let applied = apply_records(db, &records)?;
             report.pulled_segments += 1;
             report.pulled_rows += applied;
-            db.upsert_pull_cursor(&PullCursor {
-                remote_name: remote_name.to_string(),
-                prefix: stream_cursor_key.clone(),
-                last_segment_key: key.clone(),
-                updated_at: now_ms(),
-            })?;
+            if !behind_missing {
+                db.upsert_pull_cursor(&PullCursor {
+                    remote_name: remote_name.to_string(),
+                    prefix: stream_cursor_key.clone(),
+                    last_segment_key: key.clone(),
+                    updated_at: now_ms(),
+                })?;
+            }
         }
     }
     Ok(())
@@ -1040,6 +1051,12 @@ fn remote_allows_session_repo(patterns: &RepoPatterns, repo_slug: Option<&str>) 
     }
 }
 
+fn is_rule_edge(edge: &EdgeRow) -> bool {
+    edge.rel == REL_APPLIES_TO_GLOB
+        || edge.rel == REL_APPLIES_TO_TOOL
+        || edge.rel == REL_LINKED_COMMIT
+}
+
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -1159,7 +1176,7 @@ mod tests {
         EdgeRow {
             id: id.to_string(),
             src_id: src.to_string(),
-            rel: "derived_from".to_string(),
+            rel: REL_APPLIES_TO_GLOB.to_string(),
             dst_id: dst.to_string(),
             scope: scope.to_string(),
             author_id: "alice".to_string(),
@@ -1699,5 +1716,91 @@ mod tests {
         // The unscoped cursor is untouched, so a full push still sees both.
         let reports = run_remote_sync(&db, &config, &push_only()).unwrap();
         assert_eq!(reports[0].pushed_rows, 2);
+    }
+
+    #[test]
+    fn rules_push_only_includes_rule_relevant_edges() {
+        let tmp = TempDir::new().unwrap();
+        let remote = file_remote(&tmp.path().join("remote"), RemoteKind::Personal);
+        let dir = tmp.path().join("a");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = config_for(
+            &dir,
+            "machine-a",
+            "alice",
+            vec![("personal", remote.clone())],
+        );
+        let db = Db::open(&config.db_path).unwrap();
+
+        let session = session_row("s-rules", "machine-a", Some("github.com/acme/tape"));
+        db.insert_session(&session).unwrap();
+        let note = note_row("n-rule", "personal", None, "machine-a", "keep it lean");
+        db.insert_note(&note).unwrap();
+        let rule_edge = EdgeRow {
+            id: "e-rule-glob".to_string(),
+            src_id: note.id.clone(),
+            rel: REL_APPLIES_TO_GLOB.to_string(),
+            dst_id: "src/**".to_string(),
+            scope: "personal".to_string(),
+            author_id: "alice".to_string(),
+            machine_id: "machine-a".to_string(),
+            created_at: 1_700_000_000_500,
+        };
+        let transcript_edge = EdgeRow {
+            id: "e-touched".to_string(),
+            src_id: session.id.clone(),
+            rel: "touched_file".to_string(),
+            dst_id: "src/lib.rs".to_string(),
+            scope: "personal".to_string(),
+            author_id: "alice".to_string(),
+            machine_id: "machine-a".to_string(),
+            created_at: 1_700_000_000_501,
+        };
+        let failed_edge = EdgeRow {
+            id: "e-failed".to_string(),
+            src_id: session.id.clone(),
+            rel: "failed_cmd".to_string(),
+            dst_id: "cargo test".to_string(),
+            scope: "personal".to_string(),
+            author_id: "alice".to_string(),
+            machine_id: "machine-a".to_string(),
+            created_at: 1_700_000_000_502,
+        };
+        db.insert_edge(&rule_edge).unwrap();
+        db.insert_edge(&transcript_edge).unwrap();
+        db.insert_edge(&failed_edge).unwrap();
+
+        run_remote_sync(&db, &config, &push_only()).unwrap();
+        let store = StoreClient::from_remote(&remote).unwrap();
+        let rule_keys = runtime().block_on(store.list_keys("rules")).unwrap();
+        assert_eq!(
+            rule_keys.len(),
+            1,
+            "one rules segment expected: {rule_keys:?}"
+        );
+        let records = read_all_records(&store, "rules");
+        assert_eq!(note_contents(&records), vec!["keep it lean".to_string()]);
+        let edge_rels: Vec<&str> = records
+            .iter()
+            .filter_map(|record| match record {
+                SegmentRecord::Edge(edge) => Some(edge.rel.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(edge_rels, vec![REL_APPLIES_TO_GLOB]);
+        assert!(!edge_rels.contains(&"touched_file"));
+        assert!(!edge_rels.contains(&"failed_cmd"));
+
+        // The cursor advanced past the filtered edges: a later note is pushed.
+        let note2 = note_row("n-rule-2", "personal", None, "machine-a", "second rule");
+        db.insert_note(&note2).unwrap();
+        run_remote_sync(&db, &config, &push_only()).unwrap();
+        let rule_keys = runtime().block_on(store.list_keys("rules")).unwrap();
+        assert_eq!(rule_keys.len(), 2);
+        let notes = note_contents(&read_all_records(&store, "rules"));
+        assert_eq!(
+            notes,
+            vec!["keep it lean".to_string(), "second rule".to_string()]
+        );
     }
 }

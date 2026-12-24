@@ -1,6 +1,6 @@
 //! OpenCode and Zcode adapter (shared SQLite transcript store).
 //!
-//! Both harnesses persist transcripts in SQLite with the same three-table
+//! Legacy harnesses (Zcode and OpenCode v1) persist transcripts in a three-table
 //! shape:
 //!
 //! ```text
@@ -9,9 +9,19 @@
 //! part(id, message_id, session_id, time_created, time_updated, data)
 //! ```
 //!
+//! OpenCode 2.x uses the normalized v2 schema:
+//!
+//! ```text
+//! session_v2(id, parent_id, directory, agent, time_created, time_updated, ...)
+//! session_message(id, session_id, type, seq, time_created, time_updated, data)
+//! session_part(message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
+//! ```
+//!
 //! `message.data` and `part.data` are JSON. Conversational text lives in
 //! `part.data.type = "text"`, tool calls in `"tool"`, file edits in `"patch"`
 //! and private chain-of-thought in `"reasoning"` (never stored as content).
+//! The schema is detected from `sqlite_master`; databases with neither layout
+//! are skipped without an error.
 //!
 //! SQLite databases are not append-only JSONL, so the cursor tracks the
 //! combined `(size, mtime)` of the database file *and* its sibling `-wal` file.
@@ -31,8 +41,9 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 
 use super::{
-    args_from_value, emit_tool_call_edges, emit_tool_result_edges, emit_touched_file_edges,
-    file_size_and_mtime, message_id, tool_call_id, HarnessAdapter, IngestContext, IngestStats,
+    args_from_value, content_text, emit_tool_call_edges, emit_tool_result_edges,
+    emit_touched_file_edges, file_size_and_mtime, message_id, tool_call_id, HarnessAdapter,
+    IngestContext, IngestStats,
 };
 use crate::config::{detect_repo_info, Config};
 use crate::db::{deterministic_session_id, Db, IngestCursor, MessageRow, SessionRow, ToolCallRow};
@@ -101,11 +112,34 @@ pub(crate) fn ingest_database(
         }
     }
 
-    stats.files_updated = 1;
     let conn = open_read_only(path)?;
-    let sessions = load_sessions(&conn, db, ctx, harness, &mut stats)?;
+    let Some(schema) = detect_schema(&conn)? else {
+        // An empty/unrecognized database (for example, a freshly-created
+        // OpenCode file before migrations) is not an error. Advance the cursor
+        // so we only re-open it when its size/mtime actually changes.
+        return Ok((
+            IngestCursor {
+                file_path: path.to_string_lossy().to_string(),
+                harness: harness.to_string(),
+                byte_offset: combined_size,
+                file_size: combined_size,
+                mtime_ns: combined_mtime,
+            },
+            stats,
+        ));
+    };
+
+    stats.files_updated = 1;
+    let sessions = load_sessions(&conn, db, ctx, harness, &mut stats, schema)?;
     for session in &sessions {
-        ingest_session_messages(&conn, db, ctx, harness, session, &mut stats)?;
+        match schema {
+            SchemaVersion::V1 => {
+                ingest_session_messages(&conn, db, ctx, harness, session, &mut stats)?;
+            }
+            SchemaVersion::V2 => {
+                ingest_session_messages_v2(&conn, db, ctx, harness, session, &mut stats)?;
+            }
+        }
     }
 
     Ok((
@@ -118,6 +152,34 @@ pub(crate) fn ingest_database(
         },
         stats,
     ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchemaVersion {
+    V1,
+    V2,
+}
+
+/// Detect which OpenCode/Zcode SQLite schema a database uses.
+///
+/// Returns `Ok(None)` for databases that are not initialized yet or use an
+/// unrelated schema; callers skip those calmly instead of failing the sync.
+fn detect_schema(conn: &Connection) -> Result<Option<SchemaVersion>> {
+    let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?;
+    let tables: HashSet<String> = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .filter_map(Result::ok)
+        .collect();
+    if tables.contains("session_v2")
+        && tables.contains("session_message")
+        && tables.contains("session_part")
+    {
+        Ok(Some(SchemaVersion::V2))
+    } else if tables.contains("session") && tables.contains("message") && tables.contains("part") {
+        Ok(Some(SchemaVersion::V1))
+    } else {
+        Ok(None)
+    }
 }
 
 fn open_read_only(path: &Path) -> Result<Connection> {
@@ -169,19 +231,28 @@ fn load_sessions(
     ctx: &IngestContext,
     harness: &str,
     stats: &mut IngestStats,
+    schema: SchemaVersion,
 ) -> Result<Vec<SessionInfo>> {
-    let has_agent = table_columns(conn, "session")?.contains("agent");
+    let table = match schema {
+        SchemaVersion::V1 => "session",
+        SchemaVersion::V2 => "session_v2",
+    };
+    let has_agent = table_columns(conn, table)?.contains("agent");
     let sql = if has_agent {
-        "SELECT id, parent_id, directory, time_created, agent
-         FROM session ORDER BY time_created ASC, rowid ASC"
+        format!(
+            "SELECT id, parent_id, directory, time_created, agent
+             FROM {table} ORDER BY time_created ASC, rowid ASC"
+        )
     } else {
-        "SELECT id, parent_id, directory, time_created, NULL
-         FROM session ORDER BY time_created ASC, rowid ASC"
+        format!(
+            "SELECT id, parent_id, directory, time_created, NULL
+             FROM {table} ORDER BY time_created ASC, rowid ASC"
+        )
     };
 
     let mut raw_sessions = Vec::new();
     {
-        let mut stmt = conn.prepare(sql)?;
+        let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             raw_sessions.push(RawSession {
@@ -222,7 +293,7 @@ fn load_sessions(
             .map(str::to_string)
             .or_else(|| {
                 if parent_native.is_some() {
-                    first_message_agent(conn, &raw.id).ok().flatten()
+                    first_message_agent(conn, &raw.id, schema).ok().flatten()
                 } else {
                     None
                 }
@@ -296,11 +367,22 @@ fn root_native(id: &str, parents: &HashMap<String, Option<String>>) -> String {
 ///
 /// Zcode has no `session.agent` column; its subagent sessions carry the agent
 /// label on their messages instead.
-fn first_message_agent(conn: &Connection, session_id: &str) -> Result<Option<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT data FROM message
-         WHERE session_id = ?1 ORDER BY time_created ASC, rowid ASC",
-    )?;
+fn first_message_agent(
+    conn: &Connection,
+    session_id: &str,
+    schema: SchemaVersion,
+) -> Result<Option<String>> {
+    let sql = match schema {
+        SchemaVersion::V1 => {
+            "SELECT data FROM message
+             WHERE session_id = ?1 ORDER BY time_created ASC, rowid ASC"
+        }
+        SchemaVersion::V2 => {
+            "SELECT data FROM session_message
+             WHERE session_id = ?1 ORDER BY seq ASC, rowid ASC"
+        }
+    };
+    let mut stmt = conn.prepare(sql)?;
     let mut rows = stmt.query([session_id])?;
     while let Some(row) = rows.next()? {
         let Some(data) = row.get::<_, Option<String>>(0)? else {
@@ -328,6 +410,7 @@ fn first_message_agent(conn: &Connection, session_id: &str) -> Result<Option<Str
 #[derive(Debug)]
 struct MessageRecord {
     id: String,
+    role: String,
     timestamp: i64,
     data: Value,
 }
@@ -388,10 +471,159 @@ fn ingest_session_messages(
         };
         let record = MessageRecord {
             id: row.get(0)?,
+            role: data
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("assistant")
+                .to_string(),
             timestamp: normalize_epoch_ms(row.get(1)?),
             data,
         };
         let parts = parts_by_message.remove(&record.id).unwrap_or_default();
+        ingest_message(db, ctx, harness, session, record, parts, stats)?;
+    }
+    Ok(())
+}
+
+/// OpenCode v2 stores messages in `session_message` and assistant parts in
+/// `session_part` (with the part payload including its `type` and tool `id`).
+fn ingest_session_messages_v2(
+    conn: &Connection,
+    db: &Db,
+    ctx: &IngestContext,
+    harness: &str,
+    session: &SessionInfo,
+    stats: &mut IngestStats,
+) -> Result<()> {
+    let mut parts_by_message: HashMap<String, Vec<PartRecord>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT message_id, ordinal, type, call_id, time_created, data
+             FROM session_part WHERE session_id = ?1
+             ORDER BY message_id ASC, ordinal ASC, rowid ASC",
+        )?;
+        let mut rows = stmt.query([&session.native_id])?;
+        while let Some(row) = rows.next()? {
+            let message_id: String = row.get(0)?;
+            let ordinal: i64 = row.get(1)?;
+            let part_type: String = row.get(2)?;
+            let call_id: Option<String> = row.get(3)?;
+            let timestamp = normalize_epoch_ms(row.get(4)?);
+            let Some(raw) = row.get::<_, Option<String>>(5)? else {
+                continue;
+            };
+            let Ok(mut data) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            if let Some(object) = data.as_object_mut() {
+                // `session_part.type` is canonical; keep a copy in the JSON so
+                // the shared message/tool parser sees the same shape as Zcode.
+                object
+                    .entry("type".to_string())
+                    .or_insert_with(|| Value::String(part_type.clone()));
+            }
+            let id = call_id
+                .filter(|id| !id.trim().is_empty())
+                .or_else(|| {
+                    data.get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.trim().is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| format!("{message_id}:{ordinal}:{part_type}"));
+            parts_by_message
+                .entry(message_id)
+                .or_default()
+                .push(PartRecord {
+                    id,
+                    timestamp,
+                    data,
+                });
+        }
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT id, type, time_created, data FROM session_message
+         WHERE session_id = ?1 ORDER BY seq ASC, rowid ASC",
+    )?;
+    let mut rows = stmt.query([&session.native_id])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let role: String = row.get(1)?;
+        if role != "user" && role != "assistant" {
+            continue;
+        }
+        let Some(raw) = row.get::<_, Option<String>>(3)? else {
+            continue;
+        };
+        let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let timestamp = normalize_epoch_ms(row.get(2)?);
+        let mut parts = parts_by_message.remove(&id).unwrap_or_default();
+
+        // Imported/migrated API messages may still carry inline content with
+        // no `session_part` rows. Live v2 messages clear `content` once parts
+        // are written, so only use the inline array when no parts exist.
+        if parts.is_empty() {
+            if let Some(content) = data.get("content").and_then(Value::as_array) {
+                for (index, item) in content.iter().enumerate() {
+                    let Some(object) = item.as_object() else {
+                        continue;
+                    };
+                    let Some(part_type) = object.get("type").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let part_timestamp = object
+                        .get("time")
+                        .and_then(|time| time.get("created"))
+                        .and_then(Value::as_i64)
+                        .map(normalize_epoch_ms)
+                        .unwrap_or(timestamp);
+                    let part_id = object
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("{id}:content:{index}:{part_type}"));
+                    parts.push(PartRecord {
+                        id: part_id,
+                        timestamp: part_timestamp,
+                        data: item.clone(),
+                    });
+                }
+            }
+        }
+
+        // v2 user messages keep their text directly in `session_message.data`;
+        // synthesize a text part so the shared content parser handles it.
+        if role == "user"
+            && !parts
+                .iter()
+                .any(|part| part.data.get("type").and_then(Value::as_str) == Some("text"))
+        {
+            if let Some(text) = data
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+            {
+                parts.insert(
+                    0,
+                    PartRecord {
+                        id: format!("{id}:text"),
+                        timestamp,
+                        data: json!({"type": "text", "text": text}),
+                    },
+                );
+            }
+        }
+
+        let record = MessageRecord {
+            id,
+            role,
+            timestamp,
+            data,
+        };
         ingest_message(db, ctx, harness, session, record, parts, stats)?;
     }
     Ok(())
@@ -406,11 +638,7 @@ fn ingest_message(
     parts: Vec<PartRecord>,
     stats: &mut IngestStats,
 ) -> Result<()> {
-    let role = record
-        .data
-        .get("role")
-        .and_then(Value::as_str)
-        .unwrap_or("assistant");
+    let role = record.role.as_str();
     if role != "user" && role != "assistant" {
         return Ok(());
     }
@@ -457,19 +685,33 @@ fn ingest_message(
     let tape_message_id = message_id(harness, &session.native_id, &record.id);
     let meta = {
         let mut m = serde_json::Map::new();
+        let model_value = record.data.get("model");
         if let Some(model) = record
             .data
             .get("modelID")
-            .or_else(|| record.data.get("model"))
             .and_then(Value::as_str)
+            .or_else(|| model_value.and_then(Value::as_str))
         {
             m.insert("model".to_string(), json!(model));
+        } else if let Some(model) = model_value.and_then(Value::as_object) {
+            if let Some(id) = model
+                .get("id")
+                .or_else(|| model.get("modelID"))
+                .and_then(Value::as_str)
+            {
+                m.insert("model".to_string(), json!(id));
+            }
         }
         if let Some(provider) = record
             .data
             .get("providerID")
             .or_else(|| record.data.get("provider"))
             .and_then(Value::as_str)
+            .or_else(|| {
+                model_value
+                    .and_then(|model| model.get("providerID"))
+                    .and_then(Value::as_str)
+            })
         {
             m.insert("provider".to_string(), json!(provider));
         }
@@ -532,12 +774,11 @@ fn ingest_tool_part(
         .unwrap_or_default();
     let error_value = state.get("error").filter(|value| !value.is_null());
     let is_error = status == "error" || error_value.is_some();
-    let output = state
-        .get("output")
-        .filter(|value| !value.is_null())
-        .or(error_value)
-        .map(value_to_text)
-        .filter(|text| !text.is_empty());
+    let output = tool_output_text(&state).or_else(|| {
+        error_value
+            .map(error_to_text)
+            .filter(|text| !text.is_empty())
+    });
 
     let call = part
         .data
@@ -545,14 +786,29 @@ fn ingest_tool_part(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|call| !call.is_empty())
+        .or_else(|| {
+            part.data
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|call| !call.is_empty())
+        })
         .unwrap_or(&part.id)
         .to_string();
     let name = part
         .data
-        .get("tool")
+        .get("name")
+        .or_else(|| part.data.get("tool"))
         .and_then(Value::as_str)
         .unwrap_or("tool")
         .to_string();
+    let timestamp = part
+        .data
+        .get("time")
+        .and_then(|time| time.get("created"))
+        .and_then(Value::as_i64)
+        .map(normalize_epoch_ms)
+        .unwrap_or(part.timestamp);
     let row = ToolCallRow {
         id: tool_call_id(harness, &session.native_id, &call),
         session_id: session.tape_id.clone(),
@@ -563,7 +819,7 @@ fn ingest_tool_part(
         is_error,
         author_id: ctx.author_id.clone(),
         machine_id: ctx.machine_id.clone(),
-        timestamp: part.timestamp,
+        timestamp,
     };
 
     let inserted = db.insert_tool_call(&row)?;
@@ -588,6 +844,47 @@ fn ingest_tool_part(
             emit_tool_result_edges(db, ctx, &session.tape_id, &row.id, row.timestamp)?;
     }
     Ok(())
+}
+
+/// Extract the tool output from legacy (`state.output`) and OpenCode v2
+/// (`state.content` blocks / `state.metadata.output`) tool payloads.
+fn tool_output_text(state: &Value) -> Option<String> {
+    if let Some(output) = state.get("output").filter(|value| !value.is_null()) {
+        let text = value_to_text(output);
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    if let Some(output) = state
+        .get("metadata")
+        .and_then(|metadata| metadata.get("output"))
+        .filter(|value| !value.is_null())
+    {
+        let text = value_to_text(output);
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    if let Some(content) = state.get("content").filter(|value| !value.is_null()) {
+        let text = content_text(content);
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn error_to_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Object(object) => object
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| value_to_text(value)),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
 }
 
 fn value_to_text(value: &Value) -> String {
@@ -978,6 +1275,408 @@ mod tests {
             .map(|edge| edge.dst_id.as_str())
             .collect();
         assert!(failed_cmds.contains("false --verbose"));
+    }
+
+    fn create_v2_database(path: &Path) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                parent_id TEXT,
+                directory TEXT NOT NULL,
+                agent TEXT,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL
+            );
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                type TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL
+            );
+            CREATE TABLE session_part (
+                message_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                call_id TEXT,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL,
+                PRIMARY KEY (message_id, ordinal)
+            );
+            ",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn insert_v2_session(
+        conn: &Connection,
+        id: &str,
+        parent_id: Option<&str>,
+        directory: &str,
+        agent: Option<&str>,
+        time_created: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO session_v2
+             (id, project_id, parent_id, directory, agent, time_created, time_updated)
+             VALUES (?1, 'proj', ?2, ?3, ?4, ?5, ?5)",
+            rusqlite::params![id, parent_id, directory, agent, time_created],
+        )
+        .unwrap();
+    }
+
+    fn insert_v2_message(
+        conn: &Connection,
+        id: &str,
+        session_id: &str,
+        kind: &str,
+        seq: i64,
+        data: Value,
+        time_created: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO session_message
+             (id, session_id, type, seq, time_created, time_updated, data)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+            rusqlite::params![id, session_id, kind, seq, time_created, data.to_string()],
+        )
+        .unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_v2_part(
+        conn: &Connection,
+        message_id: &str,
+        session_id: &str,
+        ordinal: i64,
+        kind: &str,
+        call_id: Option<&str>,
+        data: Value,
+        time_created: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO session_part
+             (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+            rusqlite::params![
+                message_id,
+                session_id,
+                ordinal,
+                kind,
+                call_id,
+                time_created,
+                data.to_string()
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn ingests_opencode_v2_sessions_messages_tools_and_inline_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::write(
+            project.join(".git/HEAD"),
+            "ref: refs/heads/feature/v2
+",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:acme/opencode-v2.git\n",
+        )
+        .unwrap();
+        let project_path = project.to_string_lossy().to_string();
+
+        let db_path = dir.path().join("opencode.db");
+        let conn = create_v2_database(&db_path);
+        insert_v2_session(
+            &conn,
+            "sess-v2-parent",
+            None,
+            &project_path,
+            Some("build"),
+            1_700_000_000_000,
+        );
+        insert_v2_session(
+            &conn,
+            "sess-v2-child",
+            Some("sess-v2-parent"),
+            &project_path,
+            Some("explore"),
+            1_700_000_001_000,
+        );
+
+        insert_v2_message(
+            &conn,
+            "msg-v2-u1",
+            "sess-v2-parent",
+            "user",
+            0,
+            json!({
+                "text": "hello v2",
+                "time": {"created": 1_700_000_003_000i64}
+            }),
+            1_700_000_003_000,
+        );
+        insert_v2_message(
+            &conn,
+            "msg-v2-a1",
+            "sess-v2-parent",
+            "assistant",
+            1,
+            json!({
+                "agent": "build",
+                "model": {"providerID": "opencode", "id": "glm-5"},
+                "cost": 0.0125,
+                "tokens": {
+                    "input": 100,
+                    "output": 20,
+                    "reasoning": 5,
+                    "cache": {"read": 10, "write": 2}
+                },
+                "time": {
+                    "created": 1_700_000_004_000i64,
+                    "completed": 1_700_000_004_500i64
+                },
+                "content": []
+            }),
+            1_700_000_004_000,
+        );
+        insert_v2_part(
+            &conn,
+            "msg-v2-a1",
+            "sess-v2-parent",
+            0,
+            "text",
+            None,
+            json!({"type": "text", "text": "running v2 tool", "time": {"created": 1_700_000_004_001i64}}),
+            1_700_000_004_001,
+        );
+        insert_v2_part(
+            &conn,
+            "msg-v2-a1",
+            "sess-v2-parent",
+            1,
+            "reasoning",
+            None,
+            json!({"type": "reasoning", "text": "v2 private reasoning"}),
+            1_700_000_004_002,
+        );
+        insert_v2_part(
+            &conn,
+            "msg-v2-a1",
+            "sess-v2-parent",
+            2,
+            "tool",
+            Some("call_v2_1"),
+            json!({
+                "type": "tool",
+                "id": "call_v2_1",
+                "name": "Bash",
+                "state": {
+                    "status": "completed",
+                    "input": {"command": "echo v2"},
+                    "content": [{"type": "text", "text": "v2 output"}]
+                },
+                "time": {"created": 1_700_000_004_003i64}
+            }),
+            1_700_000_004_003,
+        );
+        insert_v2_part(
+            &conn,
+            "msg-v2-a1",
+            "sess-v2-parent",
+            3,
+            "tool",
+            Some("call_v2_2"),
+            json!({
+                "type": "tool",
+                "id": "call_v2_2",
+                "name": "Bash",
+                "state": {
+                    "status": "error",
+                    "input": {"command": "false v2"},
+                    "error": {"type": "tool.execution", "message": "exit 1"}
+                },
+                "time": {"created": 1_700_000_004_004i64}
+            }),
+            1_700_000_004_004,
+        );
+
+        // A migrated message with inline content and no session_part rows.
+        insert_v2_message(
+            &conn,
+            "msg-v2-inline",
+            "sess-v2-parent",
+            "assistant",
+            2,
+            json!({
+                "agent": "build",
+                "model": {"providerID": "opencode", "id": "glm-5-mini"},
+                "time": {"created": 1_700_000_005_000i64},
+                "content": [
+                    {"type": "text", "text": "inline text"},
+                    {
+                        "type": "tool",
+                        "id": "call_inline",
+                        "name": "read",
+                        "state": {
+                            "status": "completed",
+                            "input": {"filePath": format!("{project_path}/src/inline.rs")},
+                            "output": "inline output"
+                        },
+                        "time": {"created": 1_700_000_005_001i64}
+                    }
+                ]
+            }),
+            1_700_000_005_000,
+        );
+        drop(conn);
+
+        let db = Db::open_in_memory().unwrap();
+        let (cursor, stats) = OpenCodeAdapter
+            .ingest_file(&db, &db_path, None, &ctx())
+            .unwrap();
+        assert_eq!(stats.files_scanned, 1);
+        assert_eq!(stats.files_updated, 1);
+        assert_eq!(stats.sessions_added, 2);
+        assert_eq!(stats.messages_added, 3);
+        assert_eq!(stats.tool_calls_added, 3);
+
+        let parent = db
+            .get_session(&session_id("sess-v2-parent"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            parent.repo_slug.as_deref(),
+            Some("github.com/acme/opencode-v2")
+        );
+        assert_eq!(parent.git_branch.as_deref(), Some("feature/v2"));
+        assert_eq!(parent.agent_name.as_deref(), Some("build"));
+        let child = db
+            .get_session(&session_id("sess-v2-child"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            child.parent_session_id.as_deref(),
+            Some(session_id("sess-v2-parent").as_str())
+        );
+
+        let messages = db
+            .messages_for_session(&session_id("sess-v2-parent"))
+            .unwrap();
+        assert_eq!(messages.len(), 3);
+        let user = messages
+            .iter()
+            .find(|message| message.id == message_id(HARNESS, "sess-v2-parent", "msg-v2-u1"))
+            .unwrap();
+        assert_eq!(user.role, "user");
+        assert_eq!(user.content, "hello v2");
+        let assistant = messages
+            .iter()
+            .find(|message| message.id == message_id(HARNESS, "sess-v2-parent", "msg-v2-a1"))
+            .unwrap();
+        assert_eq!(assistant.role, "assistant");
+        assert_eq!(assistant.content, "running v2 tool");
+        assert!(!assistant.content.contains("v2 private reasoning"));
+        let meta = assistant.meta.as_ref().expect("v2 usage meta");
+        assert_eq!(meta["model"], json!("glm-5"));
+        assert_eq!(meta["provider"], json!("opencode"));
+        assert_eq!(meta["input_tokens"], json!(100));
+        assert_eq!(meta["output_tokens"], json!(20));
+        assert_eq!(meta["cache_read_tokens"], json!(10));
+        assert_eq!(meta["cache_write_tokens"], json!(2));
+        assert_eq!(meta["cost_usd"], json!(0.0125));
+
+        let reasoning_hits = db
+            .search(&SearchFilter {
+                query: "v2 private reasoning".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(reasoning_hits.is_empty());
+
+        let bash = db
+            .get_tool_call(&tool_call_id(HARNESS, "sess-v2-parent", "call_v2_1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(bash.name, "Bash");
+        assert_eq!(bash.output.as_deref(), Some("v2 output"));
+        assert_eq!(bash.args["command"], "echo v2");
+        let failed = db
+            .get_tool_call(&tool_call_id(HARNESS, "sess-v2-parent", "call_v2_2"))
+            .unwrap()
+            .unwrap();
+        assert!(failed.is_error);
+        assert_eq!(failed.output.as_deref(), Some("exit 1"));
+
+        let inline = messages
+            .iter()
+            .find(|message| message.id == message_id(HARNESS, "sess-v2-parent", "msg-v2-inline"))
+            .unwrap();
+        assert_eq!(inline.content, "inline text");
+        let inline_tool = db
+            .get_tool_call(&tool_call_id(HARNESS, "sess-v2-parent", "call_inline"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(inline_tool.output.as_deref(), Some("inline output"));
+
+        let edges = db.get_edges_for_src(&session_id("sess-v2-parent")).unwrap();
+        assert!(edges
+            .iter()
+            .any(|edge| edge.rel == "touched_file" && edge.dst_id == "src/inline.rs"));
+        assert!(edges
+            .iter()
+            .any(|edge| edge.rel == "failed_cmd" && edge.dst_id.contains("false v2")));
+
+        // Re-ingesting unchanged content is a deterministic no-op.
+        let (_, second) = OpenCodeAdapter
+            .ingest_file(&db, &db_path, Some(&cursor), &ctx())
+            .unwrap();
+        assert_eq!(second.files_updated, 0);
+        assert_eq!(second.sessions_added, 0);
+        assert_eq!(second.messages_added, 0);
+        let (_, forced) = OpenCodeAdapter
+            .ingest_file(&db, &db_path, None, &ctx())
+            .unwrap();
+        assert_eq!(forced.sessions_added, 0);
+        assert_eq!(forced.messages_added, 0);
+        assert_eq!(forced.tool_calls_added, 0);
+    }
+
+    #[test]
+    fn skips_database_without_recognized_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("opencode.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE unrelated (id TEXT PRIMARY KEY);")
+            .unwrap();
+        drop(conn);
+
+        let db = Db::open_in_memory().unwrap();
+        let (cursor, stats) = OpenCodeAdapter
+            .ingest_file(&db, &db_path, None, &ctx())
+            .unwrap();
+        assert_eq!(stats.files_scanned, 1);
+        assert_eq!(stats.files_updated, 0);
+        assert_eq!(stats.sessions_added, 0);
+        assert!(cursor.file_size > 0);
+
+        let (_, second) = OpenCodeAdapter
+            .ingest_file(&db, &db_path, Some(&cursor), &ctx())
+            .unwrap();
+        assert_eq!(second.files_scanned, 1);
+        assert_eq!(second.files_updated, 0);
     }
 
     #[test]

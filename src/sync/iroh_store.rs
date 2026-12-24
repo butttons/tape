@@ -13,11 +13,14 @@ use std::str::FromStr;
 
 use anyhow::{anyhow, Context, Result};
 use futures::TryStreamExt;
+use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::protocol::Router;
-use iroh::{Endpoint, SecretKey};
+use iroh::{Endpoint, EndpointAddr, EndpointId, PublicKey, SecretKey};
+use iroh_blobs::api::downloader::Shuffled;
+use iroh_blobs::protocol::GetRequest;
 use iroh_blobs::store::fs::FsStore;
-use iroh_blobs::{BlobsProtocol, ALPN as BLOBS_ALPN};
+use iroh_blobs::{BlobsProtocol, Hash, ALPN as BLOBS_ALPN};
 use iroh_docs::api::protocol::{AddrInfoOptions, ShareMode};
 use iroh_docs::api::Doc;
 use iroh_docs::protocol::Docs;
@@ -41,6 +44,10 @@ pub struct IrohStore {
     blobs: FsStore,
     doc: Doc,
     author: AuthorId,
+    /// Node ids embedded in the ticket. Kept alongside `doc.get_sync_peers()`
+    /// as download providers, and their addresses are registered with the
+    /// endpoint address lookup so downloads work before the first docs sync.
+    ticket_nodes: Vec<EndpointId>,
 }
 
 impl std::fmt::Debug for IrohStore {
@@ -65,6 +72,8 @@ impl IrohStore {
 
         let (router, blobs, docs) = spawn_node(data_dir).await?;
         let author = docs.author_default().await?;
+        let ticket_nodes = endpoint_ids(&ticket.nodes);
+        register_node_addrs(router.endpoint(), &ticket.nodes);
         let doc = docs
             .import(ticket)
             .await
@@ -75,6 +84,7 @@ impl IrohStore {
             blobs,
             doc,
             author,
+            ticket_nodes,
         })
     }
 
@@ -113,6 +123,10 @@ impl IrohStore {
     }
 
     /// Read the blob stored at `full_key`.
+    ///
+    /// If the document entry is present but its content blob has not reached
+    /// this node yet (historical/backlogged entries often sync metadata first),
+    /// explicitly download it from known doc peers or the ticket nodes.
     pub async fn get_bytes(&self, full_key: &str) -> Result<Vec<u8>> {
         let entry = self
             .doc
@@ -120,14 +134,15 @@ impl IrohStore {
             .await
             .with_context(|| format!("querying iroh doc key '{full_key}'"))?
             .ok_or_else(|| anyhow!("iroh doc key '{full_key}' not found"))?;
-        let hash = entry.content_hash();
-        let bytes = self
-            .blobs
-            .blobs()
-            .get_bytes(hash)
-            .await
-            .with_context(|| format!("reading iroh blob {hash} for '{full_key}'"))?;
-        Ok(bytes.to_vec())
+        fetch_blob_with_fallback(
+            &self.blobs,
+            self.router.endpoint(),
+            &self.doc,
+            entry.content_hash(),
+            &self.ticket_nodes,
+        )
+        .await
+        .with_context(|| format!("reading iroh blob for '{full_key}'"))
     }
 
     /// List all keys under `full_prefix`, sorted lexicographically.
@@ -159,6 +174,84 @@ impl IrohStore {
             .shutdown()
             .await
             .map_err(|err| anyhow!("shutting down iroh router: {err}"))
+    }
+}
+
+/// Register ticket node addressing info with the endpoint's address lookup so
+/// both docs sync and the blob downloader can dial peers by `EndpointId`.
+pub(crate) fn register_node_addrs(endpoint: &Endpoint, nodes: &[EndpointAddr]) {
+    if nodes.is_empty() {
+        return;
+    }
+    let lookup = MemoryLookup::new();
+    for node in nodes {
+        lookup.add_endpoint_info(node.clone());
+    }
+    if let Ok(services) = endpoint.address_lookup() {
+        services.add(lookup);
+    }
+}
+
+/// Stable, deduplicated provider ids from a ticket's endpoint addresses.
+pub(crate) fn endpoint_ids(nodes: &[EndpointAddr]) -> Vec<EndpointId> {
+    let mut ids = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        if !ids.contains(&node.id) {
+            ids.push(node.id);
+        }
+    }
+    ids
+}
+
+/// Read a blob from the local store, falling back to an explicit download from
+/// `doc.get_sync_peers()` and any ticket providers.
+pub(crate) async fn fetch_blob_with_fallback(
+    blobs: &FsStore,
+    endpoint: &Endpoint,
+    doc: &Doc,
+    hash: Hash,
+    ticket_providers: &[EndpointId],
+) -> Result<Vec<u8>> {
+    match blobs.blobs().get_bytes(hash).await {
+        Ok(bytes) => Ok(bytes.to_vec()),
+        Err(local_err) => {
+            let mut providers: Vec<EndpointId> = Vec::new();
+            for id in ticket_providers {
+                if !providers.contains(id) {
+                    providers.push(*id);
+                }
+            }
+            if let Ok(Some(peers)) = doc.get_sync_peers().await {
+                for peer in peers {
+                    if let Ok(public_key) = PublicKey::from_bytes(&peer) {
+                        let id: EndpointId = public_key.into();
+                        if !providers.contains(&id) {
+                            providers.push(id);
+                        }
+                    }
+                }
+            }
+            if providers.is_empty() {
+                return Err(anyhow!(
+                    "reading iroh blob {hash}: local blob unavailable ({local_err:#}) and no peers are known"
+                ));
+            }
+
+            let store = (*blobs).clone();
+            let downloader = store.downloader(endpoint);
+            let download = downloader.download(GetRequest::blob(hash), Shuffled::new(providers));
+            if let Err(err) = download.await {
+                return Err(anyhow!(
+                    "downloading missing iroh blob {hash} from peers failed: {err} (local read: {local_err:#})"
+                ));
+            }
+            let bytes = blobs
+                .blobs()
+                .get_bytes(hash)
+                .await
+                .map_err(|err| anyhow!("reading iroh blob {hash} after download: {err:#}"))?;
+            Ok(bytes.to_vec())
+        }
     }
 }
 

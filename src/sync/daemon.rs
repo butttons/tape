@@ -16,6 +16,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use futures::TryStreamExt;
 use iroh::protocol::Router;
+use iroh::EndpointId;
 use iroh_blobs::store::fs::FsStore;
 use iroh_docs::api::protocol::{AddrInfoOptions, ShareMode};
 use iroh_docs::api::Doc;
@@ -28,9 +29,12 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify};
 
+use crate::adapters;
 use crate::config::Config;
 use crate::db::Db;
-use crate::sync::iroh_store::{default_iroh_dir, spawn_node};
+use crate::sync::iroh_store::{
+    default_iroh_dir, endpoint_ids, fetch_blob_with_fallback, register_node_addrs, spawn_node,
+};
 use crate::sync::{run_remote_sync, SyncOptions};
 
 /// Default periodic sync interval for `tape daemon`.
@@ -211,11 +215,11 @@ struct DaemonState {
     blobs: FsStore,
     docs: Docs,
     author: AuthorId,
-    open_docs: Mutex<HashMap<NamespaceId, Doc>>,
+    open_docs: Mutex<HashMap<NamespaceId, (Doc, Vec<EndpointId>)>>,
 }
 
 impl DaemonState {
-    async fn open_or_import(&self, ticket_str: &str) -> Result<Doc> {
+    async fn open_or_import(&self, ticket_str: &str) -> Result<(Doc, Vec<EndpointId>)> {
         let raw = ticket_str
             .strip_prefix("iroh://")
             .unwrap_or(ticket_str)
@@ -224,16 +228,18 @@ impl DaemonState {
             DocTicket::from_str(raw).map_err(|err| anyhow!("invalid iroh doc ticket: {err}"))?;
         let ns = ticket.capability.id();
         let mut map = self.open_docs.lock().await;
-        if let Some(doc) = map.get(&ns) {
-            return Ok(doc.clone());
+        if let Some((doc, providers)) = map.get(&ns) {
+            return Ok((doc.clone(), providers.clone()));
         }
+        let providers = endpoint_ids(&ticket.nodes);
+        register_node_addrs(self.router.endpoint(), &ticket.nodes);
         let doc = self
             .docs
             .import(ticket)
             .await
             .context("importing iroh doc ticket in daemon")?;
-        map.insert(ns, doc.clone());
-        Ok(doc)
+        map.insert(ns, (doc.clone(), providers.clone()));
+        Ok((doc, providers))
     }
 
     async fn handle_request(&self, req: DaemonRequest) -> DaemonResponse {
@@ -256,29 +262,34 @@ impl DaemonState {
                     .await
                     .context("minting iroh doc ticket")?;
                 let ns = doc.id();
-                self.open_docs.lock().await.insert(ns, doc);
+                self.open_docs.lock().await.insert(ns, (doc, Vec::new()));
                 Ok(DaemonResponse::Endpoint {
                     endpoint: format!("iroh://{ticket}"),
                 })
             }
             DaemonRequest::PutBytes { ticket, key, data } => {
-                let doc = self.open_or_import(&ticket).await?;
+                let (doc, _) = self.open_or_import(&ticket).await?;
                 doc.set_bytes(self.author, key.into_bytes(), data).await?;
                 Ok(DaemonResponse::Ok)
             }
             DaemonRequest::GetBytes { ticket, key } => {
-                let doc = self.open_or_import(&ticket).await?;
+                let (doc, providers) = self.open_or_import(&ticket).await?;
                 let entry = doc
                     .get_one(Query::key_exact(key.as_bytes()))
                     .await?
                     .ok_or_else(|| anyhow!("iroh doc key '{key}' not found"))?;
-                let bytes = self.blobs.blobs().get_bytes(entry.content_hash()).await?;
-                Ok(DaemonResponse::Bytes {
-                    data: bytes.to_vec(),
-                })
+                let bytes = fetch_blob_with_fallback(
+                    &self.blobs,
+                    self.router.endpoint(),
+                    &doc,
+                    entry.content_hash(),
+                    &providers,
+                )
+                .await?;
+                Ok(DaemonResponse::Bytes { data: bytes })
             }
             DaemonRequest::ListKeys { ticket, prefix } => {
-                let doc = self.open_or_import(&ticket).await?;
+                let (doc, _) = self.open_or_import(&ticket).await?;
                 let query = if prefix.is_empty() {
                     Query::all()
                 } else {
@@ -362,7 +373,7 @@ pub async fn start_daemon(config: Config, interval: Duration) -> Result<RunningD
 
     for (remote_name, ticket_str) in iroh_remotes {
         match state.open_or_import(&ticket_str).await {
-            Ok(doc) => {
+            Ok((doc, _)) => {
                 if let Ok(events) = doc.subscribe().await {
                     let trigger = pull_trigger.clone();
                     let stop = shutdown.clone();
@@ -390,6 +401,10 @@ pub async fn start_daemon(config: Config, interval: Duration) -> Result<RunningD
         }
     }
 
+    // Ingest local transcripts once at startup; every periodic tick also
+    // ingests local transcripts before pushing/pulling.
+    run_local_ingest(&config).await;
+
     // Background sync loop: runs on gossip notifications or periodic interval.
     let sync_config = config.clone();
     let sync_stop = shutdown.clone();
@@ -401,10 +416,10 @@ pub async fn start_daemon(config: Config, interval: Duration) -> Result<RunningD
             tokio::select! {
                 _ = sync_stop.notified() => break,
                 _ = sync_trigger.notified() => {
-                    run_iroh_sync_pass(&sync_config, false, true).await;
+                    run_iroh_sync_pass(&sync_config, false, true, false).await;
                 }
                 _ = ticker.tick() => {
-                    run_iroh_sync_pass(&sync_config, true, true).await;
+                    run_iroh_sync_pass(&sync_config, true, true, true).await;
                 }
             }
         }
@@ -487,7 +502,30 @@ async fn serve_ipc_connection(stream: UnixStream, state: Arc<DaemonState>) -> Re
     Ok(())
 }
 
-async fn run_iroh_sync_pass(config: &Config, push: bool, pull: bool) {
+/// Run one local transcript ingest pass outside the Iroh node lock.
+async fn run_local_ingest(config: &Config) {
+    let cfg = config.clone();
+    match tokio::task::spawn_blocking(move || -> Result<()> {
+        let db = Db::open(&cfg.db_path)
+            .with_context(|| format!("opening tape db {}", cfg.db_path.display()))?;
+        let stats = adapters::sync_local_all(&db, &cfg)?;
+        if stats.files_updated > 0 {
+            eprintln!(
+                "tape daemon: local ingest updated {} files, +{} sessions, +{} messages",
+                stats.files_updated, stats.sessions_added, stats.messages_added
+            );
+        }
+        Ok(())
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => eprintln!("tape daemon: local ingest failed: {err:#}"),
+        Err(err) => eprintln!("tape daemon: local ingest task failed: {err}"),
+    }
+}
+
+async fn run_iroh_sync_pass(config: &Config, push: bool, pull: bool, ingest_local: bool) {
     let iroh_names: Vec<String> = config
         .remotes
         .iter()
@@ -499,40 +537,74 @@ async fn run_iroh_sync_pass(config: &Config, push: bool, pull: bool) {
         })
         .map(|(name, _)| name.clone())
         .collect();
-    if iroh_names.is_empty() {
+    if iroh_names.is_empty() && !ingest_local {
         return;
     }
 
     let cfg = config.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        let Ok(db) = Db::open(&cfg.db_path) else {
-            return;
-        };
+    match tokio::task::spawn_blocking(move || -> Result<()> {
+        let db = Db::open(&cfg.db_path)
+            .with_context(|| format!("opening tape db {}", cfg.db_path.display()))?;
+        if ingest_local {
+            match adapters::sync_local_all(&db, &cfg) {
+                Ok(stats) if stats.files_updated > 0 => eprintln!(
+                    "tape daemon: local ingest updated {} files, +{} sessions, +{} messages",
+                    stats.files_updated, stats.sessions_added, stats.messages_added
+                ),
+                Ok(_) => {}
+                Err(err) => eprintln!("tape daemon: local ingest failed: {err:#}"),
+            }
+        }
         for name in iroh_names {
             let opts = SyncOptions {
                 push,
                 pull,
-                remote: Some(name),
+                remote: Some(name.clone()),
                 ..Default::default()
             };
-            let _ = run_remote_sync(&db, &cfg, &opts);
+            if let Err(err) = run_remote_sync(&db, &cfg, &opts) {
+                eprintln!("tape daemon: sync with remote '{name}' failed: {err:#}");
+            }
         }
+        Ok(())
     })
-    .await;
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => eprintln!("tape daemon: sync pass failed: {err:#}"),
+        Err(err) => eprintln!("tape daemon: sync task failed: {err}"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{RemoteConfig, RemoteKind};
+    use crate::config::{HarnessPaths, RemoteConfig, RemoteKind};
     use crate::db::NoteRow;
     use tempfile::TempDir;
+
+    fn empty_harness_paths(tmp: &TempDir) -> HarnessPaths {
+        let missing = tmp.path().join("no-harness");
+        HarnessPaths {
+            pi_sessions_dir: Some(missing.join("pi")),
+            claude_projects_dir: Some(missing.join("claude")),
+            codex_sessions_dir: Some(missing.join("codex")),
+            codex_archived_dir: Some(missing.join("codex-archived")),
+            antigravity_dir: Some(missing.join("antigravity")),
+            kimi_code_dir: Some(missing.join("kimi-code")),
+            kimi_legacy_dir: Some(missing.join("kimi")),
+            command_code_dir: Some(missing.join("command-code")),
+            zcode_dir: Some(missing.join("zcode")),
+            opencode_dir: Some(missing.join("opencode")),
+        }
+    }
 
     fn make_config(tmp: &TempDir, author: &str, machine: &str) -> Config {
         Config {
             author_id: author.to_string(),
             machine_id: machine.to_string(),
             db_path: tmp.path().join("tape.db"),
+            harness_paths: empty_harness_paths(tmp),
             ..Default::default()
         }
     }
@@ -633,5 +705,42 @@ mod tests {
             received,
             "Peer B's daemon did not pull Alice's note into SQLite"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_ingests_local_transcripts_on_startup() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = make_config(&tmp, "alice", "laptop-a");
+        let pi_dir = tmp.path().join("pi");
+        let session_path = pi_dir.join("--work-project--").join("session.jsonl");
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &session_path,
+            concat!(
+                "{\"type\":\"session\",\"version\":3,\"id\":\"daemon-local-1\",",
+                "\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"/work/project\"}\n",
+                "{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,",
+                "\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"message\":{",
+                "\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello daemon\"}],",
+                "\"timestamp\":1700000001000}}\n"
+            ),
+        )
+        .unwrap();
+        cfg.harness_paths.pi_sessions_dir = Some(pi_dir);
+
+        let daemon = start_daemon(cfg.clone(), Duration::from_secs(60))
+            .await
+            .unwrap();
+        let db = Db::open(&cfg.db_path).unwrap();
+        let session_id = crate::db::deterministic_session_id("pi", "daemon-local-1");
+        let session = db
+            .get_session(&session_id)
+            .unwrap()
+            .expect("startup ingest");
+        assert_eq!(session.harness, "pi");
+        let messages = db.messages_for_session(&session_id).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "hello daemon");
+        daemon.shutdown().await.unwrap();
     }
 }
