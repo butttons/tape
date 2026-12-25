@@ -505,7 +505,9 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
             if json {
                 println!("{}", format::to_json(&entries)?);
             } else if entries.is_empty() {
-                println!("no matching sessions — try: tape list --limit 10 (or: tape guide search)");
+                println!(
+                    "no matching sessions — try: tape list --limit 10 (or: tape guide search)"
+                );
             } else {
                 println!("{}", format::render_file_history(&entries));
             }
@@ -1266,7 +1268,9 @@ pub(crate) fn resolve_session_id(db: &Db, id: &str) -> Result<String> {
     }
     let candidates = prefix_ids(db, "sessions", id)?;
     match candidates.as_slice() {
-        [] => bail!("no session matching id or prefix {id}\nTry: tape list --limit 10  |  tape guide list"),
+        [] => bail!(
+            "no session matching id or prefix {id}\nTry: tape list --limit 10  |  tape guide list"
+        ),
         [full] => Ok(full.clone()),
         _ => bail!(
             "ambiguous session id prefix '{id}': matches {} (pass a longer prefix)",
@@ -1410,9 +1414,7 @@ pub(crate) fn render_get_with_options(result: &GetResult, full: bool) -> String 
                 ));
                 lines.push(format!("args: {}", call.args));
                 match call.output.as_deref() {
-                    Some(output) => {
-                        lines.push(format!("output: {}", tool_snippet(output)))
-                    }
+                    Some(output) => lines.push(format!("output: {}", tool_snippet(output))),
                     None => lines.push("output: (none yet)".to_string()),
                 }
                 if call.is_error {
@@ -2729,7 +2731,10 @@ mod tests {
 
         let cli = Cli::try_parse_from(["tape", "--no-sync", "get", "deadbeef"]).unwrap();
         let err = dispatch(&cli, &config).unwrap_err().to_string();
-        assert!(err.contains("no item matching id or prefix deadbeef"), "{err}");
+        assert!(
+            err.contains("no item matching id or prefix deadbeef"),
+            "{err}"
+        );
         assert!(err.contains("Try: tape list --limit 10"), "{err}");
         assert!(err.contains("tape guide search"), "{err}");
     }

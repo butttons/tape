@@ -1319,7 +1319,10 @@ fn cli_agent_ergonomics_guide_bounds_and_hints() {
     let missing_get = m.run(&["--no-sync", "get", "deadbeef"]);
     assert!(!missing_get.status.success());
     let get_err = String::from_utf8_lossy(&missing_get.stderr);
-    assert!(get_err.contains("tape list --limit 10"), "stderr: {get_err}");
+    assert!(
+        get_err.contains("tape list --limit 10"),
+        "stderr: {get_err}"
+    );
 
     // 3. Bounded piped output + --full override + compact piped list
     let db = tape_cli::db::Db::open(&m.db).unwrap();
@@ -1360,18 +1363,30 @@ fn cli_agent_ergonomics_guide_bounds_and_hints() {
     drop(db);
 
     let piped_list = m.ok(&["--no-sync", "list"]);
-    assert!(piped_list.contains('\t'), "expected compact TSV: {piped_list}");
-    assert!(!piped_list.contains("\x1b["), "unexpected ANSI: {piped_list}");
+    assert!(
+        piped_list.contains('\t'),
+        "expected compact TSV: {piped_list}"
+    );
+    assert!(
+        !piped_list.contains("\x1b["),
+        "unexpected ANSI: {piped_list}"
+    );
 
     let bounded = m.ok(&["--no-sync", "get", "msg-big-0001"]);
     assert!(
         bounded.contains("omitted; pass --full for all)"),
         "expected bounded footer: {bounded}"
     );
-    assert!(!bounded.contains("line-120"), "expected line-120 to be omitted");
+    assert!(
+        !bounded.contains("line-120"),
+        "expected line-120 to be omitted"
+    );
 
     let full = m.ok(&["--no-sync", "get", "msg-big-0001", "--full"]);
-    assert!(full.contains("line-120"), "expected --full to show line-120");
+    assert!(
+        full.contains("line-120"),
+        "expected --full to show line-120"
+    );
     assert!(
         !full.contains("pass --full for all"),
         "unexpected truncation footer with --full"
