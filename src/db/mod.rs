@@ -28,6 +28,7 @@ pub const SCHEMA: &str = include_str!("schema.sql");
 /// A handle to the tape memory database.
 pub struct Db {
     conn: Connection,
+    max_tool_output_bytes: usize,
 }
 
 impl std::fmt::Debug for Db {
@@ -69,7 +70,10 @@ impl Db {
         let conn = Connection::open_with_flags(path, flags)
             .with_context(|| format!("opening database {} read-only", path.display()))?;
         conn.busy_timeout(Duration::from_millis(5000))?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            max_tool_output_bytes: crate::config::DEFAULT_MAX_TOOL_OUTPUT_BYTES,
+        })
     }
 
     fn init(conn: Connection) -> Result<Self> {
@@ -78,7 +82,28 @@ impl Db {
         // In-memory databases answer "memory" instead of "wal"; both are fine.
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            max_tool_output_bytes: crate::config::DEFAULT_MAX_TOOL_OUTPUT_BYTES,
+        })
+    }
+
+    /// Override the maximum byte length stored for `tool_calls.output`.
+    /// `0` disables truncation (unlimited).
+    pub fn with_max_tool_output_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_tool_output_bytes = max_bytes;
+        self
+    }
+
+    /// Set the maximum byte length stored for `tool_calls.output`.
+    /// `0` disables truncation (unlimited).
+    pub fn set_max_tool_output_bytes(&mut self, max_bytes: usize) {
+        self.max_tool_output_bytes = max_bytes;
+    }
+
+    /// Current maximum byte length stored for `tool_calls.output` (`0` = unlimited).
+    pub fn max_tool_output_bytes(&self) -> usize {
+        self.max_tool_output_bytes
     }
 
     /// Escape hatch for code that needs the raw connection (sync, migrations).

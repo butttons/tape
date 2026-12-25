@@ -4,12 +4,14 @@
 //! (`INSERT OR IGNORE`) so adapters can re-ingest the same file without
 //! duplicating rows or FTS entries.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::path::Path;
 
 use anyhow::{anyhow, Result};
 use rusqlite::types::ValueRef;
 use rusqlite::{params, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -126,8 +128,15 @@ impl Db {
     }
 
     /// Insert a tool call. Returns `false` when the id already existed.
+    ///
+    /// Caps `output` to `self.max_tool_output_bytes` (when `> 0`) using
+    /// UTF-8-safe head+tail truncation.
     pub fn insert_tool_call(&self, tc: &ToolCallRow) -> Result<bool> {
         let args = tc.args.to_string();
+        let output = tc
+            .output
+            .as_deref()
+            .map(|text| truncate_tool_output(text, self.max_tool_output_bytes));
         let changed = self.conn.execute(
             "INSERT OR IGNORE INTO tool_calls (
                  id, session_id, message_id, name, args, output, is_error,
@@ -139,7 +148,7 @@ impl Db {
                 &tc.message_id,
                 &tc.name,
                 args,
-                tc.output.as_deref(),
+                output.as_deref(),
                 i64::from(tc.is_error),
                 &tc.author_id,
                 &tc.machine_id,
@@ -154,13 +163,126 @@ impl Db {
     /// Tool results normally arrive in a later JSONL record, so adapters call
     /// this after `insert_tool_call`. The `tool_calls_au` trigger keeps
     /// `tool_outputs_fts` in sync (old terms removed, new terms indexed).
+    /// Caps `output` to `self.max_tool_output_bytes` (when `> 0`) using
+    /// UTF-8-safe head+tail truncation.
     /// Returns `false` if no row with `id` exists.
     pub fn update_tool_call_result(&self, id: &str, output: &str, is_error: bool) -> Result<bool> {
+        let capped = truncate_tool_output(output, self.max_tool_output_bytes);
         let changed = self.conn.execute(
             "UPDATE tool_calls SET output = ?2, is_error = ?3 WHERE id = ?1",
-            params![id, output, i64::from(is_error)],
+            params![id, capped.as_ref(), i64::from(is_error)],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Prune and/or retroactively cap `tool_calls.output`.
+    ///
+    /// Because `tool_calls` has `tool_calls_au` triggers, every `UPDATE`
+    /// automatically keeps `tool_outputs_fts` in sync.
+    pub fn prune_tool_outputs(&self, opts: &PruneOptions) -> Result<PruneReport> {
+        let mut report = PruneReport {
+            dry_run: opts.dry_run,
+            ..Default::default()
+        };
+
+        let tx = if opts.dry_run {
+            None
+        } else {
+            Some(self.conn.unchecked_transaction()?)
+        };
+
+        let mut pruned_ids = std::collections::HashSet::new();
+
+        if opts.tool_outputs {
+            let keep = opts.keep_small_bytes as i64;
+            let mut stmt = self.conn.prepare(
+                "SELECT id, output FROM tool_calls
+                 WHERE timestamp < ?1
+                   AND output IS NOT NULL
+                   AND length(CAST(output AS BLOB)) > ?2",
+            )?;
+            let candidates: Vec<(String, String)> = stmt
+                .query_map(params![opts.cutoff_ms, keep], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+
+            let mut update_stmt = if opts.dry_run {
+                None
+            } else {
+                Some(
+                    self.conn
+                        .prepare("UPDATE tool_calls SET output = ?2 WHERE id = ?1")?,
+                )
+            };
+
+            for (id, output) in candidates {
+                let marker = format!("[pruned: {} bytes]", output.len());
+                let saved = output.len().saturating_sub(marker.len());
+                report.pruned_rows += 1;
+                report.bytes_reclaimed += saved;
+                pruned_ids.insert(id.clone());
+                if let Some(ref mut stmt) = update_stmt {
+                    stmt.execute(params![id, marker])?;
+                }
+            }
+        }
+
+        if let Some(max_bytes) = opts.max_output_bytes.filter(|&n| n > 0) {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, output FROM tool_calls
+                 WHERE output IS NOT NULL
+                   AND length(CAST(output AS BLOB)) > ?1",
+            )?;
+            let candidates: Vec<(String, String)> = stmt
+                .query_map(params![max_bytes as i64], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+
+            let mut update_stmt = if opts.dry_run {
+                None
+            } else {
+                Some(
+                    self.conn
+                        .prepare("UPDATE tool_calls SET output = ?2 WHERE id = ?1")?,
+                )
+            };
+
+            for (id, output) in candidates {
+                if pruned_ids.contains(&id) {
+                    continue;
+                }
+                let capped = truncate_tool_output(&output, max_bytes);
+                if capped.len() < output.len() {
+                    let saved = output.len() - capped.len();
+                    report.capped_rows += 1;
+                    report.bytes_reclaimed += saved;
+                    if let Some(ref mut stmt) = update_stmt {
+                        stmt.execute(params![id, capped.as_ref()])?;
+                    }
+                }
+            }
+        }
+
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+
+        Ok(report)
+    }
+
+    /// Reclaim freed pages and truncate the WAL file to shrink the DB on disk.
+    pub fn vacuum_and_checkpoint(&self) -> Result<()> {
+        self.conn.execute_batch("VACUUM;")?;
+        let _row: (i64, i64, i64) =
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?;
+        Ok(())
     }
 
     /// Insert a note. Returns `false` when the id already existed.
@@ -1414,6 +1536,130 @@ fn value_ref_to_json(value: ValueRef<'_>) -> Value {
 }
 
 // ---------------------------------------------------------------------------
+// Tool output truncation & pruning
+// ---------------------------------------------------------------------------
+
+/// Default byte threshold preserved verbatim when `--tool-outputs` prunes old rows.
+pub const DEFAULT_PRUNE_KEEP_BYTES: usize = 1024;
+
+/// Options for [`Db::prune_tool_outputs`].
+#[derive(Debug, Clone)]
+pub struct PruneOptions {
+    /// Only rows with `timestamp < cutoff_ms` are eligible for `--tool-outputs`.
+    pub cutoff_ms: i64,
+    /// Replace old `tool_calls.output` values larger than `keep_small_bytes`
+    /// with a short marker.
+    pub tool_outputs: bool,
+    /// Preserve old outputs up to this many bytes (default: 1 KiB).
+    pub keep_small_bytes: usize,
+    /// Also retroactively cap any `tool_calls.output` larger than `N` bytes
+    /// regardless of age.
+    pub max_output_bytes: Option<usize>,
+    /// Compute counts and estimated savings without mutating the database.
+    pub dry_run: bool,
+}
+
+impl Default for PruneOptions {
+    fn default() -> Self {
+        Self {
+            cutoff_ms: 0,
+            tool_outputs: false,
+            keep_small_bytes: DEFAULT_PRUNE_KEEP_BYTES,
+            max_output_bytes: None,
+            dry_run: false,
+        }
+    }
+}
+
+/// Summary returned by [`Db::prune_tool_outputs`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PruneReport {
+    pub dry_run: bool,
+    pub pruned_rows: usize,
+    pub capped_rows: usize,
+    pub bytes_reclaimed: usize,
+    pub vacuumed: bool,
+}
+
+/// Truncate `output` to at most `max_bytes` UTF-8 bytes, keeping ~3/4 head and
+/// ~1/4 tail separated by `\n[... truncated N bytes ...]\n`.
+///
+/// * `max_bytes == 0` disables truncation (unlimited).
+/// * Always respects UTF-8 character boundaries.
+/// * Output length is strictly `<= max_bytes`, so calling this again on its
+///   own output is strictly idempotent.
+pub fn truncate_tool_output(output: &str, max_bytes: usize) -> Cow<'_, str> {
+    if max_bytes == 0 || output.len() <= max_bytes {
+        return Cow::Borrowed(output);
+    }
+
+    // Reserve space for the truncation marker so the final byte length is
+    // strictly <= max_bytes (making the function strictly idempotent).
+    let mut marker = format!("\n[... truncated {} bytes ...]\n", output.len());
+    if marker.len() >= max_bytes {
+        let end = floor_char_boundary(output, max_bytes);
+        return Cow::Owned(output[..end].to_string());
+    }
+
+    let mut head_end = 0;
+    let mut tail_start = output.len();
+    for _ in 0..3 {
+        let available = max_bytes.saturating_sub(marker.len());
+        let head_budget = (available * 3) / 4;
+        let tail_budget = available - head_budget;
+        head_end = floor_char_boundary(output, head_budget);
+        tail_start = ceil_char_boundary(output, output.len().saturating_sub(tail_budget));
+        if tail_start < head_end {
+            tail_start = head_end;
+        }
+        let omitted = tail_start.saturating_sub(head_end);
+        let next_marker = format!("\n[... truncated {omitted} bytes ...]\n");
+        if next_marker == marker {
+            break;
+        }
+        marker = next_marker;
+    }
+
+    // Final safety check in case marker length changed on the last iteration.
+    let available = max_bytes.saturating_sub(marker.len());
+    if head_end + (output.len() - tail_start) > available {
+        let head_budget = (available * 3) / 4;
+        let tail_budget = available - head_budget;
+        head_end = floor_char_boundary(output, head_budget);
+        tail_start = ceil_char_boundary(output, output.len().saturating_sub(tail_budget));
+        if tail_start < head_end {
+            tail_start = head_end;
+        }
+    }
+
+    let mut out = String::with_capacity(head_end + marker.len() + (output.len() - tail_start));
+    out.push_str(&output[..head_end]);
+    out.push_str(&marker);
+    out.push_str(&output[tail_start..]);
+    Cow::Owned(out)
+}
+
+fn floor_char_boundary(s: &str, mut index: usize) -> usize {
+    if index >= s.len() {
+        return s.len();
+    }
+    while index > 0 && !s.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(s: &str, mut index: usize) -> usize {
+    if index >= s.len() {
+        return s.len();
+    }
+    while index < s.len() && !s.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -2210,5 +2456,253 @@ mod tests {
         );
         assert_eq!(sanitize_fts_query("OR"), None);
         assert_eq!(sanitize_fts_query("_ _ real").as_deref(), Some("\"real\"*"));
+    }
+
+    #[test]
+    fn truncate_tool_output_leaves_short_and_unlimited_inputs_alone() {
+        let short = "hello world";
+        assert!(matches!(
+            truncate_tool_output(short, 32_768),
+            Cow::Borrowed("hello world")
+        ));
+        let exact = "a".repeat(100);
+        assert!(matches!(
+            truncate_tool_output(&exact, 100),
+            Cow::Borrowed(_)
+        ));
+        let huge = "x".repeat(100_000);
+        assert!(matches!(
+            truncate_tool_output(&huge, 0),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn truncate_tool_output_caps_head_and_tail_and_is_idempotent() {
+        let head_marker = "HEAD_START_SENTINEL ";
+        let tail_marker = " TAIL_END_SENTINEL";
+        let middle = "m".repeat(100_000);
+        let input = format!("{head_marker}{middle}{tail_marker}");
+
+        let capped = truncate_tool_output(&input, 32_768);
+        assert!(matches!(capped, Cow::Owned(_)));
+        assert!(capped.len() <= 32_768, "got len {}", capped.len());
+        assert!(capped.starts_with(head_marker));
+        assert!(capped.ends_with(tail_marker));
+        assert!(capped.contains("\n[... truncated "));
+        assert!(capped.contains(" bytes ...]\n"));
+
+        // Strictly idempotent: truncating again returns Borrowed verbatim.
+        let second = truncate_tool_output(&capped, 32_768);
+        assert!(matches!(second, Cow::Borrowed(_)));
+        assert_eq!(second.as_ref(), capped.as_ref());
+    }
+
+    #[test]
+    fn truncate_tool_output_respects_utf8_char_boundaries() {
+        // 4-byte emojis and 3-byte CJK chars force splits inside multi-byte sequences.
+        let emojis = "🚀🔥✅".repeat(200);
+        let capped = truncate_tool_output(&emojis, 512);
+        assert!(capped.len() <= 512);
+        assert!(capped.contains("[... truncated "));
+        assert!(matches!(truncate_tool_output(&capped, 512), Cow::Borrowed(_)));
+
+        let cjk = "日本語テスト文字列".repeat(300);
+        let capped_cjk = truncate_tool_output(&cjk, 1024);
+        assert!(capped_cjk.len() <= 1024);
+        assert!(matches!(
+            truncate_tool_output(&capped_cjk, 1024),
+            Cow::Borrowed(_)
+        ));
+
+        // tiny max_bytes smaller than marker falls back cleanly on char boundary.
+        let tiny = truncate_tool_output(&emojis, 10);
+        assert!(tiny.len() <= 10);
+        assert_eq!(tiny.as_ref(), "🚀🔥"); // 8 bytes, third emoji starts at byte 8..12
+    }
+
+    #[test]
+    fn insert_and_update_tool_call_cap_output() {
+        let db = Db::open_in_memory().unwrap().with_max_tool_output_bytes(256);
+        db.insert_session(&session("s1", 100)).unwrap();
+        db.insert_message(&message("m1", "s1", "assistant", "running"))
+            .unwrap();
+
+        let big = format!("BEGIN_{}_END", "x".repeat(2_000));
+        let mut tc = tool_call("t1", "s1", "m1", "bash");
+        tc.output = Some(big.clone());
+        assert!(db.insert_tool_call(&tc).unwrap());
+
+        let stored = db.get_tool_call("t1").unwrap().unwrap();
+        let out = stored.output.unwrap();
+        assert!(out.len() <= 256);
+        assert!(out.starts_with("BEGIN_"));
+        assert!(out.ends_with("_END"));
+
+        // update_tool_call_result also caps.
+        let big2 = format!("ALPHA_{}_OMEGA", "y".repeat(2_000));
+        assert!(db.update_tool_call_result("t1", &big2, true).unwrap());
+        let stored2 = db.get_tool_call("t1").unwrap().unwrap();
+        let out2 = stored2.output.unwrap();
+        assert!(out2.len() <= 256);
+        assert!(out2.starts_with("ALPHA_"));
+        assert!(out2.ends_with("_OMEGA"));
+        assert!(stored2.is_error);
+
+        // 0 = unlimited disables truncation.
+        let db_unlim = Db::open_in_memory().unwrap().with_max_tool_output_bytes(0);
+        db_unlim.insert_session(&session("s1", 100)).unwrap();
+        db_unlim
+            .insert_message(&message("m1", "s1", "assistant", "running"))
+            .unwrap();
+        let mut tc2 = tool_call("t2", "s1", "m1", "bash");
+        tc2.output = Some(big.clone());
+        db_unlim.insert_tool_call(&tc2).unwrap();
+        assert_eq!(
+            db_unlim.get_tool_call("t2").unwrap().unwrap().output.unwrap().len(),
+            big.len()
+        );
+    }
+
+    #[test]
+    fn prune_tool_outputs_dry_run_vs_real_and_fts_integrity() {
+        let db = Db::open_in_memory().unwrap().with_max_tool_output_bytes(0);
+        let now = 2_000_000_000_000i64;
+        let day_ms = 86_400_000i64;
+        let cutoff = now - 30 * day_ms;
+
+        db.insert_session(&session("s1", now - 60 * day_ms)).unwrap();
+        db.insert_message(&message("m1", "s1", "assistant", "kept message"))
+            .unwrap();
+        db.insert_note(&note("n1", "kept note")).unwrap();
+        db.insert_edge(&EdgeRow {
+            id: "e1".to_string(),
+            src_id: "m1".to_string(),
+            rel: "informs".to_string(),
+            dst_id: "n1".to_string(),
+            scope: "personal".to_string(),
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            created_at: now - 60 * day_ms,
+        })
+        .unwrap();
+
+        // Old large output -> pruned to marker.
+        let mut old_big = tool_call("t-old-big", "s1", "m1", "bash");
+        old_big.timestamp = now - 45 * day_ms;
+        old_big.is_error = true;
+        old_big.output = Some(format!("OLDUNIQUEWORD {}", "z".repeat(4_000)));
+        db.insert_tool_call(&old_big).unwrap();
+
+        // Old small output (<= 1 KiB) -> preserved verbatim.
+        let mut old_small = tool_call("t-old-small", "s1", "m1", "bash");
+        old_small.timestamp = now - 45 * day_ms;
+        old_small.output = Some("short old error".to_string());
+        db.insert_tool_call(&old_small).unwrap();
+
+        // Recent large output -> preserved by --tool-outputs, capped by --max-output-bytes.
+        let mut new_big = tool_call("t-new-big", "s1", "m1", "bash");
+        new_big.timestamp = now - 2 * day_ms;
+        new_big.output = Some(format!("NEWHEAD {} NEWTAIL", "q".repeat(10_000)));
+        db.insert_tool_call(&new_big).unwrap();
+
+        // Dry run must NOT mutate anything.
+        let dry = db
+            .prune_tool_outputs(&PruneOptions {
+                cutoff_ms: cutoff,
+                tool_outputs: true,
+                keep_small_bytes: DEFAULT_PRUNE_KEEP_BYTES,
+                max_output_bytes: Some(2_048),
+                dry_run: true,
+            })
+            .unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.pruned_rows, 1);
+        assert_eq!(dry.capped_rows, 1);
+        assert!(dry.bytes_reclaimed > 10_000);
+        assert!(db
+            .get_tool_call("t-old-big")
+            .unwrap()
+            .unwrap()
+            .output
+            .unwrap()
+            .contains("OLDUNIQUEWORD"));
+        assert!(db
+            .get_tool_call("t-new-big")
+            .unwrap()
+            .unwrap()
+            .output
+            .unwrap()
+            .len() > 10_000);
+
+        // Real prune.
+        let real = db
+            .prune_tool_outputs(&PruneOptions {
+                cutoff_ms: cutoff,
+                tool_outputs: true,
+                keep_small_bytes: DEFAULT_PRUNE_KEEP_BYTES,
+                max_output_bytes: Some(2_048),
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(!real.dry_run);
+        assert_eq!(real.pruned_rows, 1);
+        assert_eq!(real.capped_rows, 1);
+        assert_eq!(real.bytes_reclaimed, dry.bytes_reclaimed);
+
+        // Old big is replaced with marker; metadata & is_error preserved.
+        let after_old_big = db.get_tool_call("t-old-big").unwrap().unwrap();
+        assert!(after_old_big.is_error);
+        assert_eq!(after_old_big.name, "bash");
+        assert!(after_old_big.output.unwrap().starts_with("[pruned: "));
+
+        // Old small preserved verbatim.
+        assert_eq!(
+            db.get_tool_call("t-old-small").unwrap().unwrap().output.as_deref(),
+            Some("short old error")
+        );
+
+        // New big capped with head+tail.
+        let after_new_big = db
+            .get_tool_call("t-new-big")
+            .unwrap()
+            .unwrap()
+            .output
+            .unwrap();
+        assert!(after_new_big.len() <= 2_048);
+        assert!(after_new_big.starts_with("NEWHEAD"));
+        assert!(after_new_big.ends_with("NEWTAIL"));
+
+        // Sessions, messages, notes, edges untouched.
+        assert!(db.get_session("s1").unwrap().is_some());
+        assert!(db.get_message("m1").unwrap().is_some());
+        assert!(db.get_note("n1").unwrap().is_some());
+        assert_eq!(db.get_edges_for_src("m1").unwrap().len(), 1);
+
+        // FTS5 no longer matches pruned term, still matches preserved/head/tail terms.
+        let hits_old = db
+            .search(&SearchFilter {
+                query: "OLDUNIQUEWORD".to_string(),
+                include_tools: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(hits_old.is_empty());
+        let hits_head = db
+            .search(&SearchFilter {
+                query: "NEWHEAD".to_string(),
+                include_tools: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits_head.len(), 1);
+
+        // FTS5 integrity check must succeed with no error.
+        db.conn()
+            .execute(
+                "INSERT INTO tool_outputs_fts(tool_outputs_fts) VALUES('integrity-check')",
+                [],
+            )
+            .unwrap();
     }
 }

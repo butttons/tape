@@ -611,7 +611,8 @@ fn tool_sql(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result<S
     // Open read-write first so a fresh machine gets the schema and the ingest
     // cursor tables, then drop the handle: `run_readonly_sql` opens its own
     // read-only connection and refuses anything SQLite reports as writable.
-    let db = Db::open(&config.db_path)?;
+    let db = Db::open(&config.db_path)?
+        .with_max_tool_output_bytes(config.ingest.max_tool_output_bytes);
     if !no_sync {
         adapters::sync_local_all(&db, config)?;
     }
@@ -635,7 +636,8 @@ fn tool_sync(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result<
     let remote = args.optional_str("remote")?;
     let team = args.bool_or("team", false)?;
 
-    let db = Db::open(&config.db_path)?;
+    let db = Db::open(&config.db_path)?
+        .with_max_tool_output_bytes(config.ingest.max_tool_output_bytes);
     let (do_local, do_remote) = sync_plan(
         local,
         push,

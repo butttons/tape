@@ -21,7 +21,8 @@ use crate::config::{self, Config};
 use crate::context::{self, ContextOptions};
 use crate::db::{
     deterministic_id, new_uuid_v7, Db, EdgeRow, GetResult, ListSessionsFilter, NoteRow,
-    SearchFilter, KIND_MESSAGE, KIND_NOTE, KIND_SESSION, KIND_TOOL_CALL,
+    PruneOptions, SearchFilter, DEFAULT_PRUNE_KEEP_BYTES, KIND_MESSAGE, KIND_NOTE, KIND_SESSION,
+    KIND_TOOL_CALL,
 };
 use crate::format::{self, REL_APPLIES_TO_GLOB, REL_APPLIES_TO_TOOL, REL_LINKED_COMMIT};
 use crate::sync::{self, SyncOptions};
@@ -254,6 +255,25 @@ pub enum Command {
         /// Accepted for compatibility; stdin is always read.
         #[arg(long)]
         stdin: bool,
+    },
+
+    /// Reclaim disk space by pruning or retroactively capping tool outputs.
+    Prune {
+        /// Age threshold (e.g. `30d`, `14d`, `7d`, `12h`; default: `30d`).
+        #[arg(long, default_value = "30d", value_name = "DURATION")]
+        older_than: String,
+        /// Prune `tool_calls.output` older than `--older-than` (outputs > 1 KiB).
+        #[arg(long)]
+        tool_outputs: bool,
+        /// Retroactively cap any `tool_calls.output` larger than N bytes regardless of age.
+        #[arg(long, value_name = "N")]
+        max_output_bytes: Option<usize>,
+        /// Report affected rows and estimated savings without modifying the database.
+        #[arg(long)]
+        dry_run: bool,
+        /// Run `VACUUM` and `PRAGMA wal_checkpoint(TRUNCATE)` after pruning.
+        #[arg(long)]
+        vacuum: bool,
     },
 
     /// Manage sync remotes.
@@ -553,7 +573,8 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
 
         Command::Sql { sql, no_truncate } => {
             if !no_sync {
-                let db = Db::open(&config.db_path)?;
+                let db = Db::open(&config.db_path)?
+                    .with_max_tool_output_bytes(config.ingest.max_tool_output_bytes);
                 adapters::sync_local_all(&db, config)?;
                 drop(db);
             }
@@ -674,7 +695,8 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
             remote,
             team,
         } => {
-            let db = Db::open(&config.db_path)?;
+            let db = Db::open(&config.db_path)?
+                .with_max_tool_output_bytes(config.ingest.max_tool_output_bytes);
             let (do_local, do_remote) = sync_plan(
                 *local,
                 *push,
@@ -751,7 +773,8 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
         }
 
         Command::Ingest { harness, .. } => {
-            let db = Db::open(&config.db_path)?;
+            let db = Db::open(&config.db_path)?
+                .with_max_tool_output_bytes(config.ingest.max_tool_output_bytes);
             let ctx = IngestContext::from_config(config);
             let input = std::io::stdin();
             let stats = adapters::ingest_stdin(&db, harness, input.lock(), &ctx)?;
@@ -765,6 +788,53 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
                     stats.tool_calls_added,
                     stats.edges_added
                 );
+            }
+        }
+
+        Command::Prune {
+            older_than,
+            tool_outputs,
+            max_output_bytes,
+            dry_run,
+            vacuum,
+        } => {
+            if !tool_outputs && max_output_bytes.is_none() {
+                bail!("specify at least one of --tool-outputs or --max-output-bytes");
+            }
+            let age_ms = parse_duration_ms(older_than)?;
+            let cutoff_ms = chrono::Utc::now().timestamp_millis().saturating_sub(age_ms);
+            let db = Db::open(&config.db_path)?;
+            let mut report = db.prune_tool_outputs(&PruneOptions {
+                cutoff_ms,
+                tool_outputs: *tool_outputs,
+                keep_small_bytes: DEFAULT_PRUNE_KEEP_BYTES,
+                max_output_bytes: *max_output_bytes,
+                dry_run: *dry_run,
+            })?;
+            if *vacuum && !*dry_run {
+                db.vacuum_and_checkpoint()?;
+                report.vacuumed = true;
+            }
+            if json {
+                println!("{}", format::to_json(&report)?);
+            } else {
+                let mb = report.bytes_reclaimed as f64 / (1024.0 * 1024.0);
+                let verb = if report.dry_run {
+                    "would reclaim"
+                } else {
+                    "reclaimed"
+                };
+                let mut msg = format!(
+                    "{}: pruned {} rows, capped {} rows, {verb} {mb:.2} MB ({} bytes)",
+                    if report.dry_run { "dry-run" } else { "pruned" },
+                    report.pruned_rows,
+                    report.capped_rows,
+                    report.bytes_reclaimed
+                );
+                if report.vacuumed {
+                    msg.push_str(", vacuumed");
+                }
+                println!("{msg}");
             }
         }
 
@@ -829,11 +899,42 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
 /// Open the database and, unless `--no-sync` was passed, run the automatic
 /// local incremental ingest first.
 pub(crate) fn open_db(config: &Config, no_sync: bool) -> Result<Db> {
-    let db = Db::open(&config.db_path)?;
+    let db = Db::open(&config.db_path)?
+        .with_max_tool_output_bytes(config.ingest.max_tool_output_bytes);
     if !no_sync {
         adapters::sync_local_all(&db, config)?;
     }
     Ok(db)
+}
+
+/// Parse a human duration string such as `30d`, `14d`, `7d`, `12h`, `45m`,
+/// `2w`, or `60s` into milliseconds.
+pub(crate) fn parse_duration_ms(raw: &str) -> Result<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("duration cannot be empty (expected e.g. 30d, 14d, 7d, 12h)");
+    }
+    let split_idx = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (num_str, unit) = trimmed.split_at(split_idx);
+    let value: i64 = num_str
+        .parse()
+        .with_context(|| format!("invalid duration '{trimmed}' (expected e.g. 30d, 14d, 7d)"))?;
+    if value < 0 {
+        bail!("duration cannot be negative: '{trimmed}'");
+    }
+    let unit_ms: i64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "s" | "sec" | "secs" => 1_000,
+        "m" | "min" | "mins" => 60 * 1_000,
+        "h" | "hr" | "hrs" => 3_600 * 1_000,
+        "d" | "day" | "days" => 86_400 * 1_000,
+        "w" | "week" | "weeks" => 7 * 86_400 * 1_000,
+        other => bail!("unsupported duration unit '{other}' in '{trimmed}' (use s, m, h, d, or w)"),
+    };
+    value
+        .checked_mul(unit_ms)
+        .with_context(|| format!("duration overflow: '{trimmed}'"))
 }
 
 /// Decide what `tape sync` should do: `(run_local_ingest, run_remote_sync)`.
@@ -2077,5 +2178,173 @@ mod tests {
         assert!(matches!(cli.command, Command::Mcp));
         assert!(cli.no_sync);
         assert!(cli.json);
+    }
+
+    #[test]
+    fn parse_duration_ms_handles_units_and_rejects_bad_input() {
+        assert_eq!(parse_duration_ms("30d").unwrap(), 30 * 86_400_000);
+        assert_eq!(parse_duration_ms("14d").unwrap(), 14 * 86_400_000);
+        assert_eq!(parse_duration_ms("7d").unwrap(), 7 * 86_400_000);
+        assert_eq!(parse_duration_ms("12h").unwrap(), 12 * 3_600_000);
+        assert_eq!(parse_duration_ms("45m").unwrap(), 45 * 60_000);
+        assert_eq!(parse_duration_ms("2w").unwrap(), 14 * 86_400_000);
+        assert_eq!(parse_duration_ms("60s").unwrap(), 60_000);
+        assert!(parse_duration_ms("").is_err());
+        assert!(parse_duration_ms("30").is_err());
+        assert!(parse_duration_ms("10x").is_err());
+        assert!(parse_duration_ms("-5d").is_err());
+    }
+
+    #[test]
+    fn cli_parses_prune_subcommand() {
+        let cli = Cli::try_parse_from([
+            "tape",
+            "prune",
+            "--older-than",
+            "14d",
+            "--tool-outputs",
+            "--max-output-bytes",
+            "16384",
+            "--dry-run",
+            "--vacuum",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Prune {
+                older_than,
+                tool_outputs,
+                max_output_bytes,
+                dry_run,
+                vacuum,
+            } => {
+                assert_eq!(older_than, "14d");
+                assert!(tool_outputs);
+                assert_eq!(max_output_bytes, Some(16_384));
+                assert!(dry_run);
+                assert!(vacuum);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prune_command_dry_run_real_vacuum_and_fts_integrity() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("memory.db");
+        let config = Config {
+            db_path: db_path.clone(),
+            ..Config::default()
+        };
+
+        let now = chrono::Utc::now().timestamp_millis();
+        let old_ts = now - 60 * 86_400_000;
+        {
+            let db = Db::open(&db_path).unwrap().with_max_tool_output_bytes(0);
+            db.insert_session(&crate::db::SessionRow {
+                id: "s1".to_string(),
+                parent_session_id: None,
+                root_session_id: None,
+                parent_tool_call_id: None,
+                agent_name: None,
+                harness: "pi".to_string(),
+                native_id: Some("n1".to_string()),
+                repo_slug: Some(REPO.to_string()),
+                project_path: "/tmp/repo".to_string(),
+                git_branch: Some("main".to_string()),
+                author_id: "alice".to_string(),
+                machine_id: "m1".to_string(),
+                started_at: old_ts,
+                meta: None,
+            })
+            .unwrap();
+            db.insert_message(&crate::db::MessageRow {
+                id: "m1".to_string(),
+                session_id: "s1".to_string(),
+                parent_id: None,
+                role: "assistant".to_string(),
+                content: "running command".to_string(),
+                author_id: "alice".to_string(),
+                machine_id: "m1".to_string(),
+                timestamp: old_ts,
+                meta: None,
+            })
+            .unwrap();
+            for i in 0..20 {
+                db.insert_tool_call(&crate::db::ToolCallRow {
+                    id: format!("tc-{i}"),
+                    session_id: "s1".to_string(),
+                    message_id: "m1".to_string(),
+                    name: "bash".to_string(),
+                    args: serde_json::json!({"cmd": "cat big"}),
+                    output: Some(format!("BIGTOKEN_{i} {}", "A".repeat(20_000))),
+                    is_error: false,
+                    author_id: "alice".to_string(),
+                    machine_id: "m1".to_string(),
+                    timestamp: old_ts,
+                })
+                .unwrap();
+            }
+            db.vacuum_and_checkpoint().unwrap();
+        }
+        let size_before = std::fs::metadata(&db_path).unwrap().len();
+
+        // Missing both flags must fail loudly.
+        let cli_err = Cli::try_parse_from(["tape", "prune"]).unwrap();
+        assert!(dispatch(&cli_err, &config).is_err());
+
+        // Dry run must leave DB untouched.
+        let cli_dry = Cli::try_parse_from([
+            "tape",
+            "prune",
+            "--older-than",
+            "30d",
+            "--tool-outputs",
+            "--dry-run",
+            "--vacuum",
+        ])
+        .unwrap();
+        dispatch(&cli_dry, &config).unwrap();
+        {
+            let db = Db::open(&db_path).unwrap();
+            assert!(db
+                .get_tool_call("tc-0")
+                .unwrap()
+                .unwrap()
+                .output
+                .unwrap()
+                .contains("BIGTOKEN_0"));
+        }
+
+        // Real prune + vacuum must shrink file and preserve FTS5 integrity.
+        let cli_real = Cli::try_parse_from([
+            "tape",
+            "prune",
+            "--older-than",
+            "30d",
+            "--tool-outputs",
+            "--vacuum",
+        ])
+        .unwrap();
+        dispatch(&cli_real, &config).unwrap();
+        let size_after = std::fs::metadata(&db_path).unwrap().len();
+        assert!(
+            size_after < size_before,
+            "expected DB to shrink after prune+vacuum: before={size_before}, after={size_after}"
+        );
+
+        let db = Db::open(&db_path).unwrap();
+        assert!(db
+            .get_tool_call("tc-0")
+            .unwrap()
+            .unwrap()
+            .output
+            .unwrap()
+            .starts_with("[pruned: "));
+        db.conn()
+            .execute(
+                "INSERT INTO tool_outputs_fts(tool_outputs_fts) VALUES('integrity-check')",
+                [],
+            )
+            .unwrap();
     }
 }
