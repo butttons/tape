@@ -374,9 +374,29 @@ fn ingest_search_get_and_read_only_sql() {
     assert_eq!(sessions[0]["id"], json!("custom-1"));
     assert_eq!(sessions[0]["harness"], json!("custom-agent"));
     assert_eq!(sessions[0]["repo_slug"], json!(REPO));
+    assert!(
+        sessions[0]["first_user_preview"]
+            .as_str()
+            .unwrap()
+            .contains("wrangler"),
+        "expected first_user_preview in list --json: {}",
+        sessions[0]
+    );
+    let list_table = machine.ok(&["--no-sync", "list"]);
+    assert!(list_table.contains("PREVIEW"), "{list_table}");
+    assert!(
+        list_table.contains("how do we deploy the wrangler"),
+        "{list_table}"
+    );
 
-    // Message search.
-    let hits = machine.ok_json(&["--json", "--no-sync", "search", "wrangler"]);
+    // Default search deduplicates hits within the same session tree.
+    let deduped = machine.ok_json(&["--json", "--no-sync", "search", "wrangler"]);
+    let deduped = deduped.as_array().unwrap();
+    assert_eq!(deduped.len(), 1, "expected 1 deduped hit: {deduped:?}");
+    assert_eq!(deduped[0]["kind"], json!("message"));
+
+    // Message search with --no-dedupe returns all matching hits in the session.
+    let hits = machine.ok_json(&["--json", "--no-sync", "search", "--no-dedupe", "wrangler"]);
     let hits = hits.as_array().unwrap();
     assert!(hits.len() >= 2, "expected message hits: {hits:?}");
     assert!(hits.iter().all(|hit| hit["kind"] == json!("message")));
@@ -407,11 +427,33 @@ fn ingest_search_get_and_read_only_sql() {
     assert!(text.contains("how do we deploy the wrangler"), "{text}");
     assert!(text.contains("got it, thanks"), "{text}");
 
-    // Read-only SQL works.
+    // Read-only SQL works with --no-sync both before and after the subcommand.
     let rows = machine.sql("SELECT role, count(*) AS n FROM messages GROUP BY role ORDER BY role");
     assert_eq!(rows.as_array().unwrap().len(), 2);
     let table = machine.ok(&["--no-sync", "sql", "SELECT count(*) AS n FROM messages"]);
     assert!(table.contains('n') && table.contains('3'), "{table}");
+    let table_after = machine.ok(&["sql", "--no-sync", "SELECT count(*) AS n FROM messages"]);
+    assert!(
+        table_after.contains('n') && table_after.contains('3'),
+        "{table_after}"
+    );
+
+    // --no-truncate preserves full SQL values (e.g. sqlite_master.sql).
+    let truncated_schema = machine.ok(&[
+        "--no-sync",
+        "sql",
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sessions'",
+    ]);
+    assert!(truncated_schema.contains("..."), "{truncated_schema}");
+    let full_schema = machine.ok(&[
+        "--no-sync",
+        "sql",
+        "--no-truncate",
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sessions'",
+    ]);
+    assert!(!full_schema.contains("..."), "{full_schema}");
+    assert!(full_schema.contains("started_at"), "{full_schema}");
+    assert!(full_schema.contains("machine_id"), "{full_schema}");
 
     // Writes are refused.
     let stderr = machine.fail(&["--no-sync", "sql", "DELETE FROM notes"]);
@@ -423,6 +465,160 @@ fn ingest_search_get_and_read_only_sql() {
          VALUES ('n-x', 'x', 'a', 'm', 0)",
     ]);
     assert!(stderr.contains("read-only"), "{stderr}");
+}
+
+#[test]
+fn search_dedupes_subagent_trees_and_roots_only_filters_children() {
+    let machine = Machine::solo("alice");
+    machine.ok_json(&["--json", "init"]);
+
+    let lines = [
+        json!({
+            "type": "session",
+            "id": "root-1",
+            "project_path": "/tmp/tape-demo",
+            "repo_slug": REPO,
+            "git_branch": "main",
+            "started_at": 1_700_000_000_000i64
+        }),
+        json!({
+            "type": "message",
+            "id": "m-root-1",
+            "session_id": "root-1",
+            "role": "user",
+            "content": "dedupetoken\n  first   line",
+            "timestamp": 1_700_000_000_100i64
+        }),
+        json!({
+            "type": "message",
+            "id": "m-root-2",
+            "session_id": "root-1",
+            "role": "assistant",
+            "content": "dedupetoken root follow-up",
+            "timestamp": 1_700_000_000_200i64
+        }),
+        json!({
+            "type": "session",
+            "id": "child-1",
+            "parent_session_id": "root-1",
+            "root_session_id": "root-1",
+            "project_path": "/tmp/tape-demo",
+            "repo_slug": REPO,
+            "git_branch": "main",
+            "started_at": 1_700_000_000_250i64
+        }),
+        json!({
+            "type": "message",
+            "id": "m-child-1",
+            "session_id": "child-1",
+            "role": "assistant",
+            "content": "dedupetoken child secret",
+            "timestamp": 1_700_000_000_300i64
+        }),
+        json!({
+            "type": "session",
+            "id": "root-2",
+            "project_path": "/tmp/tape-demo",
+            "repo_slug": REPO,
+            "git_branch": "main",
+            "started_at": 1_700_000_001_000i64
+        }),
+        json!({
+            "type": "message",
+            "id": "m-root-3",
+            "session_id": "root-2",
+            "role": "user",
+            "content": "dedupetoken second tree",
+            "timestamp": 1_700_000_001_100i64
+        }),
+    ];
+    let stream = lines
+        .iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    machine.ok_json_stdin(&["--json", "ingest", "--harness", "custom-agent"], &stream);
+
+    // Preview is collapsed to one line even in JSON output.
+    let sessions = machine.ok_json(&["--json", "--no-sync", "list"]);
+    let sessions = sessions.as_array().unwrap();
+    let root_1 = sessions
+        .iter()
+        .find(|s| s["id"] == json!("root-1"))
+        .expect("root-1 session");
+    assert_eq!(
+        root_1["first_user_preview"],
+        json!("dedupetoken first line")
+    );
+    assert!(!root_1["first_user_preview"]
+        .as_str()
+        .unwrap()
+        .contains('\n'));
+
+    // Default search: one hit per session tree (root-1 and root-2), no child hit.
+    let default_hits = machine.ok_json(&["--json", "--no-sync", "search", "dedupetoken"]);
+    let default_hits = default_hits.as_array().unwrap();
+    assert_eq!(default_hits.len(), 2, "{default_hits:?}");
+    let mut trees: Vec<&str> = default_hits
+        .iter()
+        .map(|hit| hit["root_session_id"].as_str().unwrap())
+        .collect();
+    trees.sort_unstable();
+    assert_eq!(trees, vec!["root-1", "root-2"]);
+    assert!(default_hits
+        .iter()
+        .all(|hit| hit["session_id"] != json!("child-1")));
+
+    // --no-dedupe returns every matching hit, including the child session.
+    let all_hits = machine.ok_json(&[
+        "--json",
+        "--no-sync",
+        "search",
+        "--no-dedupe",
+        "dedupetoken",
+    ]);
+    let all_hits = all_hits.as_array().unwrap();
+    assert_eq!(all_hits.len(), 4, "{all_hits:?}");
+    assert!(all_hits
+        .iter()
+        .any(|hit| hit["session_id"] == json!("child-1")));
+
+    // --roots-only excludes child hits and still dedupes within a root session.
+    let root_hits = machine.ok_json(&[
+        "--json",
+        "--no-sync",
+        "search",
+        "--roots-only",
+        "dedupetoken",
+    ]);
+    let root_hits = root_hits.as_array().unwrap();
+    assert_eq!(root_hits.len(), 2, "{root_hits:?}");
+    assert!(root_hits
+        .iter()
+        .all(|hit| hit["session_id"] != json!("child-1")));
+
+    // Combining --roots-only with --no-dedupe shows all root-session hits.
+    let root_all = machine.ok_json(&[
+        "--json",
+        "--no-sync",
+        "search",
+        "--roots-only",
+        "--no-dedupe",
+        "dedupetoken",
+    ]);
+    let root_all = root_all.as_array().unwrap();
+    assert_eq!(root_all.len(), 3, "{root_all:?}");
+    assert!(root_all
+        .iter()
+        .all(|hit| hit["session_id"] != json!("child-1")));
+    assert_eq!(
+        root_all
+            .iter()
+            .filter(|hit| hit["session_id"] == json!("root-1"))
+            .count(),
+        2
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -931,7 +1127,7 @@ fn mcp_stdio_round_trip() {
     assert!(init["result"]["capabilities"]["tools"].is_object());
 
     let tools = responses[&2]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 14);
     let names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
@@ -940,6 +1136,8 @@ fn mcp_stdio_round_trip() {
         "tape_context",
         "tape_search",
         "tape_get",
+        "tape_history",
+        "tape_diagnose",
         "tape_list",
         "tape_pin",
         "tape_supersede",
@@ -985,4 +1183,94 @@ fn mcp_stdio_round_trip() {
     let rejected = &responses[&7];
     assert_eq!(rejected["result"]["isError"], json!(true));
     assert!(tool_text(rejected).contains("read-only"));
+}
+
+#[test]
+fn pre_tool_use_cli_filters_scoped_rules_and_dedupes_per_session() {
+    let machine = Machine::solo("alice");
+    machine.ok(&["init"]);
+    machine.ok(&["pin", "--repo", REPO, "unscoped repo rule"]);
+    machine.ok(&[
+        "pin",
+        "--repo",
+        REPO,
+        "--glob",
+        "src/**/*.rs",
+        "rustfmt rule",
+    ]);
+    machine.ok(&["pin", "--repo", REPO, "--tool", "bash", "bash quote rule"]);
+
+    let run_hook = |args: &[&str], stdin_json: &str| -> String {
+        let mut child = machine
+            .command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(stdin_json.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let sess_plain = format!("test-jit-plain-{}", std::process::id());
+    let sess_agy = format!("test-jit-agy-{}", std::process::id());
+    let payload_plain = format!(
+        r#"{{"session_id":"{sess_plain}","tool_name":"Edit","tool_input":{{"file_path":"src/main.rs"}}}}"#
+    );
+    let payload_agy = format!(
+        r#"{{"session_id":"{sess_agy}","tool_name":"Bash","tool_input":{{"command":"ls"}}}}"#
+    );
+
+    let args_plain = [
+        "--no-sync",
+        "context",
+        "--pre-tool-use",
+        "--hook",
+        "plain",
+        "--repo",
+        REPO,
+    ];
+    let first = run_hook(&args_plain, &payload_plain);
+    assert!(first.contains("rustfmt rule"), "got: {first}");
+    assert!(!first.contains("unscoped repo rule"), "got: {first}");
+    assert!(!first.contains("bash quote rule"), "got: {first}");
+
+    let second = run_hook(&args_plain, &payload_plain);
+    assert!(second.trim().is_empty(), "expected empty, got: {second}");
+
+    let args_agy = [
+        "--no-sync",
+        "context",
+        "--pre-tool-use",
+        "--hook",
+        "antigravity",
+        "--repo",
+        REPO,
+    ];
+    let first_agy = run_hook(&args_agy, &payload_agy);
+    let parsed: Value = serde_json::from_str(&first_agy).unwrap();
+    let msg = parsed["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(msg.contains("bash quote rule"), "got: {msg}");
+    assert!(!msg.contains("unscoped repo rule"), "got: {msg}");
+
+    let second_agy = run_hook(&args_agy, &payload_agy);
+    assert_eq!(second_agy.trim(), "{}");
+
+    // Clean up temp dedupe state files created by this test.
+    let seen_dir = std::env::temp_dir().join("tape-jit-seen");
+    let _ = fs::remove_file(seen_dir.join(&sess_plain));
+    let _ = fs::remove_file(seen_dir.join(&sess_agy));
 }

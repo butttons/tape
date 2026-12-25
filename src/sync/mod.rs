@@ -1088,6 +1088,7 @@ mod tests {
             author_id: author.to_string(),
             machine_id: machine.to_string(),
             db_path: dir.join("tape.db"),
+            ingest: Default::default(),
             harness_paths: HarnessPaths::default(),
             remotes: remotes
                 .into_iter()
@@ -1120,6 +1121,7 @@ mod tests {
             machine_id: machine.to_string(),
             started_at: 1_700_000_000_000,
             meta: Some(json!({"source": "test"})),
+            first_user_preview: None,
         }
     }
 

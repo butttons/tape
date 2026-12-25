@@ -321,6 +321,7 @@ fn load_sessions(
             machine_id: ctx.machine_id.clone(),
             started_at: normalize_epoch_ms(raw.time_created),
             meta: None,
+            first_user_preview: None,
         })?;
         if added {
             stats.sessions_added += 1;

@@ -224,7 +224,7 @@ pub(crate) async fn fetch_blob_with_fallback(
             if let Ok(Some(peers)) = doc.get_sync_peers().await {
                 for peer in peers {
                     if let Ok(public_key) = PublicKey::from_bytes(&peer) {
-                        let id: EndpointId = public_key.into();
+                        let id: EndpointId = public_key;
                         if !providers.contains(&id) {
                             providers.push(id);
                         }

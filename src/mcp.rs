@@ -8,9 +8,10 @@
 //! that read line-by-line never wait on a buffer.
 //!
 //! The server exposes:
-//!   * 12 tools mirroring the CLI: `tape_context`, `tape_search`, `tape_get`,
-//!     `tape_list`, `tape_pin`, `tape_supersede`, `tape_unpin`, `tape_promote`,
-//!     `tape_notes`, `tape_sql`, `tape_sync`, `tape_link`.
+//!   * 14 tools mirroring the CLI: `tape_context`, `tape_search`, `tape_get`,
+//!     `tape_history`, `tape_diagnose`, `tape_list`, `tape_pin`,
+//!     `tape_supersede`, `tape_unpin`, `tape_promote`, `tape_notes`,
+//!     `tape_sql`, `tape_sync`, `tape_link`.
 //!   * 4 prompts: `tape_recall`, `tape_pin_rule`, `tape_session_recap`,
 //!     `tape_review_rules`.
 //!   * 4 read-only resources: `tape://guide`, `tape://rules`,
@@ -46,7 +47,10 @@ use crate::commands::{
 };
 use crate::config::Config;
 use crate::context::{self, ContextOptions};
-use crate::db::{deterministic_id, Db, EdgeRow, ListSessionsFilter, NoteRow, SearchFilter};
+use crate::db::{
+    deterministic_id, Db, DiagnoseFilter, EdgeRow, FileHistoryFilter, ListSessionsFilter, NoteRow,
+    SearchFilter,
+};
 use crate::format::{self, REL_LINKED_COMMIT};
 use crate::sync::{self, SyncOptions};
 
@@ -309,6 +313,8 @@ fn call_tool(name: &str, args: &Value, config: &Config, default_no_sync: bool) -
         "tape_context" => tool_context(&args, config, default_no_sync),
         "tape_search" => tool_search(&args, config, default_no_sync),
         "tape_get" => tool_get(&args, config, default_no_sync),
+        "tape_history" => tool_history(&args, config, default_no_sync),
+        "tape_diagnose" => tool_diagnose(&args, config, default_no_sync),
         "tape_list" => tool_list(&args, config, default_no_sync),
         "tape_pin" => tool_pin(&args, config),
         "tape_supersede" => tool_supersede(&args, config),
@@ -443,6 +449,7 @@ fn tool_context(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Resu
             files: args.string_list("files")?,
             tools: args.string_list("tools")?,
             rules_only: false,
+            scoped_only: false,
         },
     )?;
 
@@ -455,12 +462,16 @@ fn tool_context(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Resu
 fn tool_search(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result<String> {
     let no_sync = args.bool_or("no_sync", default_no_sync)?;
     let db = open_db(config, no_sync)?;
+    let roots_only = args.bool_or("roots_only", false)?;
+    let no_dedupe = args.bool_or("no_dedupe", false)?;
     let hits = db.search(&SearchFilter {
         query: args.required_str("query")?,
         include_tools: args.bool_or("tools", false)?,
         repo: args.optional_str("repo")?,
         author: args.optional_str("author")?,
         limit: Some(args.usize_or("limit", 20)?),
+        roots_only,
+        dedupe_trees: !no_dedupe,
     })?;
     Ok(format::render_search_hits(&hits))
 }
@@ -474,6 +485,28 @@ fn tool_get(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result<S
         Some(result) => Ok(render_get(&result)),
         None => bail!("no item matching id or prefix {id}"),
     }
+}
+
+fn tool_history(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result<String> {
+    let no_sync = args.bool_or("no_sync", default_no_sync)?;
+    let db = open_db(config, no_sync)?;
+    let entries = db.file_history(&FileHistoryFilter {
+        file: args.required_str("file")?,
+        repo: args.optional_str("repo")?,
+        limit: Some(args.usize_or("limit", 10)?),
+    })?;
+    Ok(format::render_file_history(&entries))
+}
+
+fn tool_diagnose(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result<String> {
+    let no_sync = args.bool_or("no_sync", default_no_sync)?;
+    let db = open_db(config, no_sync)?;
+    let entries = db.diagnose(&DiagnoseFilter {
+        query: args.required_str("query")?,
+        repo: args.optional_str("repo")?,
+        limit: Some(args.usize_or("limit", 8)?),
+    })?;
+    Ok(format::render_diagnose_entries(&entries))
 }
 
 fn tool_list(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result<String> {
@@ -605,18 +638,26 @@ fn tool_notes(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result
 fn tool_sql(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result<String> {
     let sql = args.required_str("sql")?;
     let no_sync = args.bool_or("no_sync", default_no_sync)?;
+    let no_truncate = args.bool_or("no_truncate", false)?;
+    let output_format = args.optional_str("format")?;
 
     // Open read-write first so a fresh machine gets the schema and the ingest
     // cursor tables, then drop the handle: `run_readonly_sql` opens its own
     // read-only connection and refuses anything SQLite reports as writable.
-    let db = Db::open(&config.db_path)?;
+    let db =
+        Db::open(&config.db_path)?.with_max_tool_output_bytes(config.ingest.max_tool_output_bytes);
     if !no_sync {
         adapters::sync_local_all(&db, config)?;
     }
     drop(db);
 
     let (columns, rows) = Db::run_readonly_sql(&config.db_path, &sql)?;
-    Ok(format::render_sql_table(&columns, &rows))
+    match output_format.as_deref().unwrap_or("table") {
+        "table" => Ok(format::render_sql_table_full(&columns, &rows, no_truncate)),
+        "json" => format::render_sql_json(&columns, &rows),
+        "tsv" => Ok(format::render_sql_tsv(&columns, &rows)),
+        other => bail!("invalid format '{other}': expected 'table', 'json', or 'tsv'"),
+    }
 }
 
 fn tool_sync(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result<String> {
@@ -628,7 +669,8 @@ fn tool_sync(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result<
     let remote = args.optional_str("remote")?;
     let team = args.bool_or("team", false)?;
 
-    let db = Db::open(&config.db_path)?;
+    let db =
+        Db::open(&config.db_path)?.with_max_tool_output_bytes(config.ingest.max_tool_output_bytes);
     let (do_local, do_remote) = sync_plan(
         local,
         push,
@@ -813,6 +855,14 @@ fn tool_definitions() -> Value {
                         "minimum": 1,
                         "description": "Maximum hits (default 20)."
                     },
+                    "roots_only": {
+                        "type": "boolean",
+                        "description": "Exclude message/tool hits from child/subagent sessions (notes still appear)."
+                    },
+                    "no_dedupe": {
+                        "type": "boolean",
+                        "description": "Return all matching hits instead of deduplicating by session tree."
+                    },
                     "no_sync": {
                         "type": "boolean",
                         "description": "Skip the automatic local transcript ingest."
@@ -842,6 +892,60 @@ fn tool_definitions() -> Value {
                     }
                 },
                 "required": ["id"]
+            }
+        },
+        {
+            "name": "tape_history",
+            "description": "Show recent sessions that touched a file (via touched_file edges). Matches exact paths, suffixes (%/<file>), or falls back to substring matching.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": {
+                        "type": "string",
+                        "description": "File path, relative path, or suffix/substring to match."
+                    },
+                    "repo": {
+                        "type": "string",
+                        "description": "Restrict to one repository (full slug or trailing segment)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum sessions (default 10)."
+                    },
+                    "no_sync": {
+                        "type": "boolean",
+                        "description": "Skip the automatic local transcript ingest."
+                    }
+                },
+                "required": ["file"]
+            }
+        },
+        {
+            "name": "tape_diagnose",
+            "description": "Search past sessions that hit a similar error or failed command (failed_cmd edges and errored tool calls), returning the error snippet and the following assistant message (resolution/diagnosis).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Error text, command fragment, or diagnostic query."
+                    },
+                    "repo": {
+                        "type": "string",
+                        "description": "Restrict to one repository (full slug or trailing segment)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum sessions (default 8)."
+                    },
+                    "no_sync": {
+                        "type": "boolean",
+                        "description": "Skip the automatic local transcript ingest."
+                    }
+                },
+                "required": ["query"]
             }
         },
         {
@@ -1001,7 +1105,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "tape_sql",
-            "description": "Run one strictly read-only SQL query. Tables: sessions, messages, tool_calls, notes, edges, active_notes. Tool arguments are JSONB: tool_calls.args ->> '$.path'.",
+            "description": "Run one strictly read-only SQL query. Timestamps are Unix epoch milliseconds (UTC integers). JSONB columns (args, meta) use `args ->> '$.key'` or `json(col)`. Tables/views: sessions(id, parent_session_id, root_session_id, parent_tool_call_id, agent_name, harness, native_id, repo_slug, project_path, git_branch, author_id, machine_id, started_at, meta); messages(id, session_id, parent_id, role, content, author_id, machine_id, timestamp, meta); tool_calls(id, session_id, message_id, name, args, output, is_error, author_id, machine_id, timestamp); notes(id, content, scope, repo_slug, source_msg_id, supersedes_id, is_tombstone, author_id, machine_id, created_at); active_notes(view with same columns as notes, hiding tombstoned/superseded); edges(id, src_id, rel, dst_id, scope, author_id, machine_id, created_at).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1012,6 +1116,15 @@ fn tool_definitions() -> Value {
                     "no_sync": {
                         "type": "boolean",
                         "description": "Skip the automatic local transcript ingest."
+                    },
+                    "no_truncate": {
+                        "type": "boolean",
+                        "description": "Do not truncate or collapse cell values in table output (default false)."
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["table", "json", "tsv"],
+                        "description": "Output format: 'table' (default), 'json', or 'tsv'."
                     }
                 },
                 "required": ["sql"]
@@ -1486,9 +1599,9 @@ const TAPE_GUIDE: &str = r#"# tape MCP Guide
 `tape` is local-first memory for coding agents: searchable transcripts from
 supported harnesses plus append-only pinned rules (personal or team scoped).
 
-## Tools (12)
+## Tools (14)
 
-- **Context & recall:** `tape_context`, `tape_search`, `tape_get`, `tape_list`
+- **Context & recall:** `tape_context`, `tape_search`, `tape_get`, `tape_history`, `tape_diagnose`, `tape_list`
 - **Rules (append-only):** `tape_pin`, `tape_supersede`, `tape_unpin`, `tape_promote`, `tape_notes`
 - **Analytics, sync & links:** `tape_sql` (read-only), `tape_sync`, `tape_link`
 
@@ -1519,8 +1632,16 @@ with `tape --no-sync mcp` or the call passes `"no_sync": true`. Use
 
 ## Read-only SQL schema
 
-Tables/views for `tape_sql`: `sessions`, `messages`, `tool_calls` (JSONB `args`),
-`notes`, `edges`, and `active_notes`. Writes are refused.
+All timestamps (`started_at`, `timestamp`, `created_at`) are Unix epoch
+milliseconds (UTC integers). JSONB columns (`args`, `meta`) use
+`args ->> '$.key'` or `json(col)`. Writes are refused.
+
+- `sessions(id, parent_session_id, root_session_id, parent_tool_call_id, agent_name, harness, native_id, repo_slug, project_path, git_branch, author_id, machine_id, started_at, meta)`
+- `messages(id, session_id, parent_id, role, content, author_id, machine_id, timestamp, meta)`
+- `tool_calls(id, session_id, message_id, name, args, output, is_error, author_id, machine_id, timestamp)`
+- `notes(id, content, scope, repo_slug, source_msg_id, supersedes_id, is_tombstone, author_id, machine_id, created_at)`
+- `active_notes` (view with same columns as `notes`, hiding tombstoned/superseded)
+- `edges(id, src_id, rel, dst_id, scope, author_id, machine_id, created_at)`
 "#;
 
 fn resource_definitions() -> Value {
@@ -1816,6 +1937,7 @@ mod tests {
             machine_id: "test-machine".to_string(),
             started_at: 1_700_000_000_000,
             meta: None,
+            first_user_preview: None,
         })
         .unwrap();
         db.insert_message(&MessageRow {
@@ -1985,7 +2107,7 @@ mod tests {
         let responses = run_session(&config, &[request(1, "tools/list", json!({}))]);
 
         let tools = responses[0]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 14);
 
         let mut names: Vec<&str> = tools
             .iter()
@@ -1996,7 +2118,9 @@ mod tests {
             names,
             vec![
                 "tape_context",
+                "tape_diagnose",
                 "tape_get",
+                "tape_history",
                 "tape_link",
                 "tape_list",
                 "tape_notes",
@@ -2277,6 +2401,100 @@ mod tests {
         assert!(edges
             .iter()
             .any(|edge| edge.rel == REL_LINKED_COMMIT && edge.dst_id == "abc123def"));
+    }
+
+    #[test]
+    fn tape_sql_exposes_schema_and_supports_no_truncate_and_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let db = Db::open(&config.db_path).unwrap();
+        let long_content = "x".repeat(120);
+        db.insert_note(&NoteRow {
+            id: "n-long".to_string(),
+            content: long_content.clone(),
+            scope: "personal".to_string(),
+            repo_slug: Some(REPO.to_string()),
+            source_msg_id: None,
+            supersedes_id: None,
+            is_tombstone: false,
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            created_at: 1_700_000_000_000,
+        })
+        .unwrap();
+        drop(db);
+
+        let tools = tool_definitions();
+        let sql_tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "tape_sql")
+            .unwrap();
+        let desc = sql_tool["description"].as_str().unwrap();
+        for expected in [
+            "sessions(",
+            "messages(",
+            "tool_calls(",
+            "notes(",
+            "active_notes(",
+            "edges(",
+            "author_id",
+            "machine_id",
+            "repo_slug",
+            "started_at",
+            "timestamp",
+            "created_at",
+            "args ->> '$.key'",
+            "milliseconds",
+        ] {
+            assert!(desc.contains(expected), "missing {expected:?} in: {desc}");
+        }
+
+        let responses = run_session(
+            &config,
+            &[
+                tool_call(
+                    1,
+                    "tape_sql",
+                    json!({ "sql": "SELECT content FROM notes WHERE id = 'n-long'" }),
+                ),
+                tool_call(
+                    2,
+                    "tape_sql",
+                    json!({ "sql": "SELECT content FROM notes WHERE id = 'n-long'", "no_truncate": true }),
+                ),
+                tool_call(
+                    3,
+                    "tape_sql",
+                    json!({ "sql": "SELECT id, content FROM notes WHERE id = 'n-long'", "format": "json" }),
+                ),
+                tool_call(
+                    4,
+                    "tape_sql",
+                    json!({ "sql": "SELECT id, content FROM notes WHERE id = 'n-long'", "format": "tsv" }),
+                ),
+                tool_call(5, "tape_sql", json!({ "sql": "SELECT 1", "format": "xml" })),
+            ],
+        );
+
+        let truncated = tool_text(&responses[0]);
+        assert!(truncated.contains("..."), "{truncated}");
+        assert!(!truncated.contains(&long_content), "{truncated}");
+
+        let full = tool_text(&responses[1]);
+        assert!(!full.contains("..."), "{full}");
+        assert!(full.contains(&long_content), "{full}");
+
+        let json_out: Value = serde_json::from_str(&tool_text(&responses[2])).unwrap();
+        assert_eq!(json_out[0]["id"], json!("n-long"));
+        assert_eq!(json_out[0]["content"], json!(long_content));
+
+        let tsv = tool_text(&responses[3]);
+        assert_eq!(tsv, format!("id\tcontent\nn-long\t{long_content}"));
+
+        assert!(tool_is_error(&responses[4]));
+        assert!(tool_text(&responses[4]).contains("invalid format"));
     }
 
     #[test]
@@ -2777,5 +2995,243 @@ mod tests {
             assert_eq!(response["error"]["code"], json!(-32603), "{response}");
             assert!(response.get("result").is_none());
         }
+    }
+
+    #[test]
+    fn history_and_diagnose_tools_return_expected_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        seed_session(&config);
+        {
+            let db = Db::open(&config.db_path).unwrap();
+            db.insert_edge(&EdgeRow {
+                id: "e-hist-1".to_string(),
+                src_id: "s1".to_string(),
+                rel: "touched_file".to_string(),
+                dst_id: "src/lib.rs".to_string(),
+                scope: "personal".to_string(),
+                author_id: "alice".to_string(),
+                machine_id: "m1".to_string(),
+                created_at: 1_700_000_000_300,
+            })
+            .unwrap();
+            db.insert_edge(&EdgeRow {
+                id: "e-diag-1".to_string(),
+                src_id: "s1".to_string(),
+                rel: "failed_cmd".to_string(),
+                dst_id: "cargo test --locked".to_string(),
+                scope: "personal".to_string(),
+                author_id: "alice".to_string(),
+                machine_id: "m1".to_string(),
+                created_at: 1_700_000_000_400,
+            })
+            .unwrap();
+            db.insert_message(&MessageRow {
+                id: "m-fix".to_string(),
+                session_id: "s1".to_string(),
+                parent_id: None,
+                role: "assistant".to_string(),
+                content: "ran cargo update to refresh lockfile".to_string(),
+                author_id: "alice".to_string(),
+                machine_id: "m1".to_string(),
+                timestamp: 1_700_000_000_500,
+                meta: None,
+            })
+            .unwrap();
+        }
+
+        let responses = run_session(
+            &config,
+            &[
+                request(
+                    1,
+                    "tools/call",
+                    json!({
+                        "name": "tape_history",
+                        "arguments": { "file": "lib.rs", "no_sync": true }
+                    }),
+                ),
+                request(
+                    2,
+                    "tools/call",
+                    json!({
+                        "name": "tape_diagnose",
+                        "arguments": { "query": "locked", "no_sync": true }
+                    }),
+                ),
+                request(
+                    3,
+                    "tools/call",
+                    json!({
+                        "name": "tape_history",
+                        "arguments": { "no_sync": true }
+                    }),
+                ),
+            ],
+        );
+        let hist_text = tool_text(&responses[0]);
+        assert!(hist_text.contains("src/lib.rs"), "got: {hist_text}");
+        let diag_text = tool_text(&responses[1]);
+        assert!(
+            diag_text.contains("cargo test --locked"),
+            "got: {diag_text}"
+        );
+        assert!(
+            diag_text.contains("ran cargo update to refresh lockfile"),
+            "got: {diag_text}"
+        );
+        assert_eq!(responses[2]["result"]["isError"], json!(true));
+    }
+
+    #[test]
+    fn tool_search_supports_roots_only_and_no_dedupe() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let db = Db::open(&config.db_path).unwrap();
+
+        let make_session = |id: &str, parent: Option<&str>| SessionRow {
+            id: id.to_string(),
+            parent_session_id: parent.map(str::to_string),
+            root_session_id: parent.map(|_| "root-s".to_string()),
+            parent_tool_call_id: None,
+            agent_name: None,
+            harness: "pi".to_string(),
+            native_id: None,
+            repo_slug: Some(REPO.to_string()),
+            project_path: "/tmp/tape".to_string(),
+            git_branch: Some("main".to_string()),
+            author_id: "tester".to_string(),
+            machine_id: "test-machine".to_string(),
+            started_at: 1_700_000_000_000,
+            meta: None,
+            first_user_preview: None,
+        };
+        db.insert_session(&make_session("root-s", None)).unwrap();
+        db.insert_session(&make_session("child-1", Some("root-s")))
+            .unwrap();
+        db.insert_session(&make_session("child-2", Some("root-s")))
+            .unwrap();
+
+        let insert_msg = |id: &str, sess: &str, content: &str, ts: i64| {
+            db.insert_message(&crate::db::MessageRow {
+                id: id.to_string(),
+                session_id: sess.to_string(),
+                parent_id: None,
+                role: "user".to_string(),
+                content: content.to_string(),
+                author_id: "tester".to_string(),
+                machine_id: "test-machine".to_string(),
+                timestamp: ts,
+                meta: None,
+            })
+            .unwrap();
+        };
+        insert_msg("m-root", "root-s", "mcpdedupe root message", 1);
+        insert_msg("m-root-2", "root-s", "mcpdedupe root second", 2);
+        insert_msg("m-c1", "child-1", "mcpdedupe child one message", 3);
+        insert_msg("m-c2", "child-2", "mcpdedupe child two message", 4);
+        db.insert_note(&NoteRow {
+            id: "n-mcp".to_string(),
+            content: "mcpdedupe pinned note".to_string(),
+            scope: "personal".to_string(),
+            repo_slug: Some(REPO.to_string()),
+            source_msg_id: None,
+            supersedes_id: None,
+            is_tombstone: false,
+            author_id: "tester".to_string(),
+            machine_id: "test-machine".to_string(),
+            created_at: 4,
+        })
+        .unwrap();
+        drop(db);
+
+        let responses = run_session(
+            &config,
+            &[
+                request(
+                    1,
+                    "tools/call",
+                    json!({
+                        "name": "tape_search",
+                        "arguments": { "query": "mcpdedupe", "no_sync": true }
+                    }),
+                ),
+                request(
+                    2,
+                    "tools/call",
+                    json!({
+                        "name": "tape_search",
+                        "arguments": { "query": "mcpdedupe", "no_dedupe": true, "no_sync": true }
+                    }),
+                ),
+                request(
+                    3,
+                    "tools/call",
+                    json!({
+                        "name": "tape_search",
+                        "arguments": { "query": "mcpdedupe", "roots_only": true, "no_sync": true }
+                    }),
+                ),
+                request(
+                    4,
+                    "tools/call",
+                    json!({
+                        "name": "tape_search",
+                        "arguments": {
+                            "query": "mcpdedupe",
+                            "roots_only": true,
+                            "no_dedupe": true,
+                            "no_sync": true
+                        }
+                    }),
+                ),
+            ],
+        );
+
+        let default_text = responses[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            default_text.lines().count(),
+            2,
+            "default should dedupe tree + keep note: {default_text}"
+        );
+        assert!(default_text.contains("m-root"));
+        assert!(default_text.contains("n-mcp"));
+
+        let no_dedupe_text = responses[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            no_dedupe_text.lines().count(),
+            5,
+            "no_dedupe should return all 5 hits: {no_dedupe_text}"
+        );
+
+        let roots_text = responses[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            roots_text.lines().count(),
+            2,
+            "roots_only should dedupe root hits and keep note: {roots_text}"
+        );
+        assert!(roots_text.contains("m-root"));
+        assert!(roots_text.contains("n-mcp"));
+        assert!(!roots_text.contains("m-c1"));
+        assert!(!roots_text.contains("m-c2"));
+
+        let roots_all_text = responses[3]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            roots_all_text.lines().count(),
+            3,
+            "roots_only + no_dedupe should keep both root hits + note: {roots_all_text}"
+        );
+        assert!(roots_all_text.contains("m-root-2"));
+        assert!(roots_all_text.contains("n-mcp"));
+        assert!(!roots_all_text.contains("m-c1"));
+        assert!(!roots_all_text.contains("m-c2"));
     }
 }

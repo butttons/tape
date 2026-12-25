@@ -28,6 +28,7 @@ pub const SCHEMA: &str = include_str!("schema.sql");
 /// A handle to the tape memory database.
 pub struct Db {
     conn: Connection,
+    max_tool_output_bytes: usize,
 }
 
 impl std::fmt::Debug for Db {
@@ -69,7 +70,10 @@ impl Db {
         let conn = Connection::open_with_flags(path, flags)
             .with_context(|| format!("opening database {} read-only", path.display()))?;
         conn.busy_timeout(Duration::from_millis(5000))?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            max_tool_output_bytes: crate::config::DEFAULT_MAX_TOOL_OUTPUT_BYTES,
+        })
     }
 
     fn init(conn: Connection) -> Result<Self> {
@@ -78,7 +82,28 @@ impl Db {
         // In-memory databases answer "memory" instead of "wal"; both are fine.
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            max_tool_output_bytes: crate::config::DEFAULT_MAX_TOOL_OUTPUT_BYTES,
+        })
+    }
+
+    /// Override the maximum byte length stored for `tool_calls.output`.
+    /// `0` disables truncation (unlimited).
+    pub fn with_max_tool_output_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_tool_output_bytes = max_bytes;
+        self
+    }
+
+    /// Set the maximum byte length stored for `tool_calls.output`.
+    /// `0` disables truncation (unlimited).
+    pub fn set_max_tool_output_bytes(&mut self, max_bytes: usize) {
+        self.max_tool_output_bytes = max_bytes;
+    }
+
+    /// Current maximum byte length stored for `tool_calls.output` (`0` = unlimited).
+    pub fn max_tool_output_bytes(&self) -> usize {
+        self.max_tool_output_bytes
     }
 
     /// Escape hatch for code that needs the raw connection (sync, migrations).
@@ -107,6 +132,9 @@ pub struct SessionRow {
     pub machine_id: String,
     pub started_at: i64,
     pub meta: Option<Value>,
+    /// First user message snippet, populated only by `list_sessions`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_user_preview: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,13 +250,73 @@ pub struct ListSessionsFilter {
 }
 
 /// Filters for `tape search`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchFilter {
     pub query: String,
     pub include_tools: bool,
     pub repo: Option<String>,
     pub author: Option<String>,
     pub limit: Option<usize>,
+    /// Exclude message/tool hits from child/subagent sessions (notes still appear).
+    pub roots_only: bool,
+    /// Deduplicate non-note hits by `coalesce(root_session_id, session_id)`.
+    ///
+    /// Defaults to `true`; set to `false` for `--no-dedupe`.
+    pub dedupe_trees: bool,
+}
+
+/// One session that touched a requested file (via `touched_file` edges).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileHistoryEntry {
+    pub session_id: String,
+    pub started_at: i64,
+    pub harness: String,
+    pub repo_slug: Option<String>,
+    pub git_branch: Option<String>,
+    pub matched_files: Vec<String>,
+    pub first_user_message: Option<String>,
+}
+
+/// Filters for `tape history`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FileHistoryFilter {
+    pub file: String,
+    pub repo: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// One past session that hit a similar error or failed command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnoseEntry {
+    pub session_id: String,
+    pub timestamp: i64,
+    pub harness: String,
+    pub repo_slug: Option<String>,
+    pub tool_name: Option<String>,
+    pub failure_snippet: String,
+    pub resolution_snippet: Option<String>,
+}
+
+/// Filters for `tape diagnose`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiagnoseFilter {
+    pub query: String,
+    pub repo: Option<String>,
+    pub limit: Option<usize>,
+}
+
+impl Default for SearchFilter {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            include_tools: false,
+            repo: None,
+            author: None,
+            limit: None,
+            roots_only: false,
+            dedupe_trees: true,
+        }
+    }
 }
 
 /// Bundle returned by [`Db::get_session_with_data`]:

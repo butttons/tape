@@ -15,7 +15,10 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::context::{ContextReport, MatchedRule};
-use crate::db::{EdgeRow, NoteRow, SearchHit, SessionRow, KIND_MESSAGE, KIND_NOTE, KIND_TOOL_CALL};
+use crate::db::{
+    DiagnoseEntry, EdgeRow, FileHistoryEntry, NoteRow, SearchHit, SessionRow, KIND_MESSAGE,
+    KIND_NOTE, KIND_TOOL_CALL,
+};
 
 /// Edge relation for a glob a rule applies to.
 pub const REL_APPLIES_TO_GLOB: &str = "applies_to_glob";
@@ -23,6 +26,10 @@ pub const REL_APPLIES_TO_GLOB: &str = "applies_to_glob";
 pub const REL_APPLIES_TO_TOOL: &str = "applies_to_tool";
 /// Edge relation linking a session to a git commit.
 pub const REL_LINKED_COMMIT: &str = "linked_commit";
+/// Edge relation linking a session to a file it touched.
+pub const REL_TOUCHED_FILE: &str = "touched_file";
+/// Edge relation linking a session to a command that failed.
+pub const REL_FAILED_CMD: &str = "failed_cmd";
 
 /// Pretty JSON (two-space indent, trailing newline added by the caller).
 pub fn to_json<T: Serialize + ?Sized>(value: &T) -> Result<String> {
@@ -107,6 +114,90 @@ pub fn render_search_hits(hits: &[SearchHit]) -> String {
     lines.join("\n")
 }
 
+/// Render file-history entries (used by `tape history`).
+pub fn render_file_history(entries: &[FileHistoryEntry]) -> String {
+    if entries.is_empty() {
+        return "no matching sessions".to_string();
+    }
+    let headers = vec![
+        "WHEN".to_string(),
+        "HARNESS".to_string(),
+        "REPO".to_string(),
+        "BRANCH".to_string(),
+        "ID".to_string(),
+        "FILES".to_string(),
+        "FIRST USER MSG".to_string(),
+    ];
+    let rows: Vec<Vec<String>> = entries
+        .iter()
+        .map(|entry| {
+            vec![
+                format_timestamp_short(entry.started_at),
+                entry.harness.clone(),
+                entry.repo_slug.clone().unwrap_or_else(|| "-".to_string()),
+                entry.git_branch.clone().unwrap_or_else(|| "-".to_string()),
+                short_id(&entry.session_id),
+                one_line(&entry.matched_files.join(", "), 48),
+                entry
+                    .first_user_message
+                    .as_deref()
+                    .map(|msg| one_line(msg, 60))
+                    .unwrap_or_else(|| "-".to_string()),
+            ]
+        })
+        .collect();
+    render_table(&headers, &rows)
+}
+
+/// Render compact file-session bullets for `tape context --files`.
+pub fn render_context_file_sessions(entries: &[FileHistoryEntry]) -> String {
+    entries
+        .iter()
+        .map(|entry| {
+            let files = entry.matched_files.join(", ");
+            let preview = entry
+                .first_user_message
+                .as_deref()
+                .map(|msg| format!(": {}", one_line(msg, 100)))
+                .unwrap_or_default();
+            format!(
+                "- {} ({}, {}, {}){preview}",
+                short_id(&entry.session_id),
+                format_timestamp_short(entry.started_at),
+                entry.harness,
+                one_line(&files, 60),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Render diagnose entries (used by `tape diagnose`).
+pub fn render_diagnose_entries(entries: &[DiagnoseEntry]) -> String {
+    if entries.is_empty() {
+        return "no matching errors".to_string();
+    }
+    let mut blocks = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let repo = entry.repo_slug.as_deref().unwrap_or("-");
+        let tool = entry.tool_name.as_deref().unwrap_or("error");
+        let failure = one_line(&entry.failure_snippet, 160);
+        let resolution = entry
+            .resolution_snippet
+            .as_deref()
+            .map(|msg| one_line(msg, 200))
+            .unwrap_or_else(|| "(no following assistant message)".to_string());
+        blocks.push(format!(
+            "[{}] {} ({}, {})\n  error: {tool}: {failure}\n  fix:   {resolution}",
+            format_timestamp_short(entry.timestamp),
+            short_id(&entry.session_id),
+            entry.harness,
+            repo,
+        ));
+    }
+    blocks.join("\n\n")
+}
+
 /// Render sessions as an aligned table.
 pub fn render_sessions(sessions: &[SessionRow]) -> String {
     if sessions.is_empty() {
@@ -119,10 +210,17 @@ pub fn render_sessions(sessions: &[SessionRow]) -> String {
         "REPO".to_string(),
         "BRANCH".to_string(),
         "ID".to_string(),
+        "PREVIEW".to_string(),
     ];
     let rows: Vec<Vec<String>> = sessions
         .iter()
         .map(|session| {
+            let preview = session
+                .first_user_preview
+                .as_deref()
+                .map(|p| one_line(p, 60))
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| "-".to_string());
             vec![
                 format_timestamp_short(session.started_at),
                 session.harness.clone(),
@@ -133,6 +231,7 @@ pub fn render_sessions(sessions: &[SessionRow]) -> String {
                     .clone()
                     .unwrap_or_else(|| "-".to_string()),
                 short_id(&session.id),
+                preview,
             ]
         })
         .collect();
@@ -141,16 +240,43 @@ pub fn render_sessions(sessions: &[SessionRow]) -> String {
 
 /// Render arbitrary rows (used by `tape list`, `tape sql`, ...).
 pub fn render_table(headers: &[String], rows: &[Vec<String>]) -> String {
+    render_table_with_options(headers, rows, false)
+}
+
+/// Render arbitrary rows, optionally keeping full cell text without collapsing
+/// whitespace or truncating at 60 characters.
+pub fn render_table_with_options(
+    headers: &[String],
+    rows: &[Vec<String>],
+    no_truncate: bool,
+) -> String {
     if headers.is_empty() {
         return String::new();
     }
     let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
     let mut body: Vec<Vec<String>> = Vec::with_capacity(rows.len());
     for row in rows {
-        let cells: Vec<String> = row.iter().map(|cell| one_line(cell, 60)).collect();
+        let cells: Vec<String> = row
+            .iter()
+            .map(|cell| {
+                if no_truncate {
+                    cell.clone()
+                } else {
+                    one_line(cell, 60)
+                }
+            })
+            .collect();
         for (idx, cell) in cells.iter().enumerate() {
             if idx < widths.len() {
-                widths[idx] = widths[idx].max(cell.chars().count());
+                let cell_width = if no_truncate {
+                    cell.lines()
+                        .map(|line| line.chars().count())
+                        .max()
+                        .unwrap_or(0)
+                } else {
+                    cell.chars().count()
+                };
+                widths[idx] = widths[idx].max(cell_width);
             }
         }
         body.push(cells);
@@ -160,19 +286,74 @@ pub fn render_table(headers: &[String], rows: &[Vec<String>]) -> String {
     out.push_str(&render_cells(headers, &widths));
     out.push('\n');
     for row in &body {
-        out.push_str(&render_cells(row, &widths));
-        out.push('\n');
+        if no_truncate && row.iter().any(|cell| cell.contains('\n')) {
+            let split: Vec<Vec<&str>> = row.iter().map(|cell| cell.split('\n').collect()).collect();
+            let height = split.iter().map(Vec::len).max().unwrap_or(1);
+            for line_idx in 0..height {
+                let visual: Vec<String> = split
+                    .iter()
+                    .map(|lines| lines.get(line_idx).copied().unwrap_or("").to_string())
+                    .collect();
+                out.push_str(&render_cells(&visual, &widths));
+                out.push('\n');
+            }
+        } else {
+            out.push_str(&render_cells(row, &widths));
+            out.push('\n');
+        }
     }
     out.trim_end().to_string()
 }
 
 /// Render a `tape sql` result table (JSON values converted for display).
 pub fn render_sql_table(headers: &[String], rows: &[Vec<Value>]) -> String {
+    render_sql_table_full(headers, rows, false)
+}
+
+/// Render a `tape sql` result table, optionally disabling truncation.
+pub fn render_sql_table_full(headers: &[String], rows: &[Vec<Value>], no_truncate: bool) -> String {
     let rows: Vec<Vec<String>> = rows
         .iter()
         .map(|row| row.iter().map(display_value).collect())
         .collect();
-    render_table(headers, &rows)
+    render_table_with_options(headers, &rows, no_truncate)
+}
+
+/// Render a `tape sql` result as tab-separated values with a header line.
+pub fn render_sql_tsv(headers: &[String], rows: &[Vec<Value>]) -> String {
+    if headers.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::with_capacity(rows.len() + 1);
+    lines.push(headers.join("\t"));
+    for row in rows {
+        let cells: Vec<String> = row
+            .iter()
+            .map(|value| {
+                display_value(value)
+                    .replace('\t', "\\t")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r")
+            })
+            .collect();
+        lines.push(cells.join("\t"));
+    }
+    lines.join("\n")
+}
+
+/// Render a `tape sql` result as a pretty JSON array of row objects.
+pub fn render_sql_json(headers: &[String], rows: &[Vec<Value>]) -> Result<String> {
+    let objects: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            let mut object = serde_json::Map::new();
+            for (idx, column) in headers.iter().enumerate() {
+                object.insert(column.clone(), row.get(idx).cloned().unwrap_or(Value::Null));
+            }
+            Value::Object(object)
+        })
+        .collect();
+    to_json(&objects)
 }
 
 fn display_value(value: &Value) -> String {
@@ -269,15 +450,37 @@ fn push_tree_line<'a>(
     }
 }
 
+/// Maximum characters of rule content emitted per rule in SessionStart hooks.
+pub const HOOK_RULE_MAX_CHARS: usize = 600;
+
+/// Maximum total characters across all rendered rule lines in SessionStart hooks.
+pub const HOOK_TOTAL_MAX_CHARS: usize = 4000;
+
 /// Render matched rules as a compact, bounded bullet list for SessionStart hooks.
+///
+/// Caps each rule's content at [`HOOK_RULE_MAX_CHARS`] characters and stops once
+/// either `max_rules` or [`HOOK_TOTAL_MAX_CHARS`] is reached (always emitting at
+/// least one rule if any matched).
 ///
 /// Returns an empty string when there are no matching rules or `max_rules == 0`.
 pub fn render_hook_rules(rules: &[MatchedRule], max_rules: usize) -> String {
+    render_hook_rules_with_budget(rules, max_rules, HOOK_TOTAL_MAX_CHARS)
+}
+
+/// Like [`render_hook_rules`], with an explicit total character budget across
+/// the rendered rule lines.
+pub fn render_hook_rules_with_budget(
+    rules: &[MatchedRule],
+    max_rules: usize,
+    max_total_chars: usize,
+) -> String {
     if rules.is_empty() || max_rules == 0 {
         return String::new();
     }
     let mut lines = Vec::with_capacity(rules.len().min(max_rules) + 2);
     lines.push("Pinned rules (tape):".to_string());
+    let mut emitted = 0usize;
+    let mut used_chars = 0usize;
     for rule in rules.iter().take(max_rules) {
         let mut line = format!("- [{}]", rule.note.scope);
         if !rule.globs.is_empty() {
@@ -287,13 +490,19 @@ pub fn render_hook_rules(rules: &[MatchedRule], max_rules: usize) -> String {
             line.push_str(&format!(" [tool: {}]", rule.tools.join(", ")));
         }
         line.push(' ');
-        line.push_str(&one_line(&rule.note.content, 240));
+        line.push_str(&one_line(&rule.note.content, HOOK_RULE_MAX_CHARS));
+        let line_chars = line.chars().count();
+        if emitted > 0 && used_chars.saturating_add(line_chars) > max_total_chars {
+            break;
+        }
+        used_chars = used_chars.saturating_add(line_chars);
+        emitted += 1;
         lines.push(line);
     }
-    if rules.len() > max_rules {
+    if rules.len() > emitted {
         lines.push(format!(
             "- ... ({} more; run `tape notes`)",
-            rules.len() - max_rules
+            rules.len() - emitted
         ));
     }
     lines.join("\n")
@@ -438,6 +647,37 @@ mod tests {
         assert!(rendered.contains('1'));
     }
 
+    #[test]
+    fn sql_table_respects_no_truncate_and_formats() {
+        let long_sql = "CREATE TABLE example (\n    id TEXT PRIMARY KEY,\n    description TEXT NOT NULL DEFAULT 'abcdefghijklmnopqrstuvwxyz0123456789'\n)";
+        let headers = vec!["name".to_string(), "sql".to_string()];
+        let rows = vec![vec![Value::from("example"), Value::from(long_sql)]];
+
+        let truncated = render_sql_table_full(&headers, &rows, false);
+        assert!(
+            truncated.contains("..."),
+            "expected truncation: {truncated}"
+        );
+        assert!(!truncated.contains("0123456789"), "{truncated}");
+
+        let full = render_sql_table_full(&headers, &rows, true);
+        assert!(!full.contains("..."), "unexpected truncation: {full}");
+        assert!(full.contains("0123456789"), "{full}");
+        assert!(full.lines().count() >= 4, "expected multiline cell: {full}");
+
+        let tsv = render_sql_tsv(&headers, &rows);
+        let tsv_lines: Vec<&str> = tsv.lines().collect();
+        assert_eq!(tsv_lines.len(), 2);
+        assert_eq!(tsv_lines[0], "name\tsql");
+        assert!(tsv_lines[1].starts_with("example\tCREATE TABLE example (\\n"));
+        assert!(tsv_lines[1].contains("0123456789"));
+
+        let json_out = render_sql_json(&headers, &rows).unwrap();
+        let parsed: Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed[0]["name"], Value::from("example"));
+        assert_eq!(parsed[0]["sql"], Value::from(long_sql));
+    }
+
     fn hit(kind: &str, id: &str, root: Option<&str>) -> SearchHit {
         SearchHit {
             kind: kind.to_string(),
@@ -494,6 +734,7 @@ mod tests {
             machine_id: "m1".to_string(),
             started_at: when,
             meta: None,
+            first_user_preview: None,
         }
     }
 
@@ -570,6 +811,7 @@ mod tests {
                 tools: vec!["bash".to_string()],
             }],
             sessions: Vec::new(),
+            file_sessions: Vec::new(),
             hits: Vec::new(),
             text: String::new(),
         };
@@ -611,5 +853,116 @@ mod tests {
         assert!(lines[0].ends_with("use pnpm"));
         assert!(lines[1].starts_with("[team] (note-b) [global]"));
         assert_eq!(render_notes(&[], &edges), "no notes");
+    }
+
+    #[test]
+    fn hook_rules_preserve_up_to_600_chars_and_truncate_above() {
+        let len_400 = "a".repeat(400);
+        let len_650 = "b".repeat(650);
+        let rules = vec![
+            crate::context::MatchedRule {
+                note: note("r1", "personal", None, &len_400),
+                matched_globs: Vec::new(),
+                matched_tools: Vec::new(),
+                globs: Vec::new(),
+                tools: Vec::new(),
+            },
+            crate::context::MatchedRule {
+                note: note("r2", "personal", None, &len_650),
+                matched_globs: Vec::new(),
+                matched_tools: Vec::new(),
+                globs: Vec::new(),
+                tools: Vec::new(),
+            },
+        ];
+        let rendered = render_hook_rules(&rules, 10);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(
+            lines[1].contains(&len_400),
+            "400-char rule must not be truncated at 240 chars"
+        );
+        assert!(
+            !lines[1].ends_with("..."),
+            "400-char rule must remain intact"
+        );
+        assert!(
+            lines[2].ends_with("..."),
+            "650-char rule must be truncated at 600 chars"
+        );
+        assert!(
+            !lines[2].contains(&len_650),
+            "650-char rule must not be emitted in full"
+        );
+        let prefix = "- [personal] ";
+        let content_part = lines[2].strip_prefix(prefix).unwrap();
+        assert_eq!(content_part.chars().count(), HOOK_RULE_MAX_CHARS);
+    }
+
+    #[test]
+    fn hook_rules_respect_total_char_budget_and_emit_at_least_one() {
+        let content = "x".repeat(550);
+        let rules: Vec<crate::context::MatchedRule> = (0..10)
+            .map(|i| crate::context::MatchedRule {
+                note: note(&format!("r{i}"), "personal", None, &content),
+                matched_globs: Vec::new(),
+                matched_tools: Vec::new(),
+                globs: Vec::new(),
+                tools: Vec::new(),
+            })
+            .collect();
+
+        // 10 * (~563 chars) > 4000, so should emit 7 rules + "... (3 more; run `tape notes`)"
+        let rendered = render_hook_rules(&rules, 20);
+        assert!(rendered.contains("run `tape notes`"));
+        let rule_lines: Vec<&str> = rendered
+            .lines()
+            .filter(|l| l.starts_with("- [personal]"))
+            .collect();
+        assert_eq!(rule_lines.len(), 7);
+        assert!(rendered.contains("- ... (3 more; run `tape notes`)"));
+
+        // Budget smaller than a single rule must still emit at least 1 rule.
+        let tiny_budget = render_hook_rules_with_budget(&rules, 20, 50);
+        let tiny_lines: Vec<&str> = tiny_budget
+            .lines()
+            .filter(|l| l.starts_with("- [personal]"))
+            .collect();
+        assert_eq!(tiny_lines.len(), 1);
+        assert!(tiny_budget.contains("- ... (9 more; run `tape notes`)"));
+    }
+
+    #[test]
+    fn render_sessions_includes_preview_column_and_handles_missing() {
+        let mut s1 = session("sess-1111", None, None, 1_700_000_000_000);
+        s1.first_user_preview = Some("Fix\n  the flaky\tsearch ranking test".to_string());
+        let s2 = session("sess-2222", None, None, 1_700_000_001_000);
+
+        let rendered = render_sessions(&[s1.clone(), s2.clone()]);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(
+            lines[0].contains("PREVIEW"),
+            "header missing PREVIEW: {}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("Fix the flaky search ranking test"),
+            "preview should be collapsed to one line: {}",
+            lines[1]
+        );
+        assert!(
+            lines[2].ends_with('-'),
+            "session without user message should show '-': {}",
+            lines[2]
+        );
+
+        let json_s1 = to_json(&s1).unwrap();
+        assert!(json_s1.contains("\"first_user_preview\""));
+        let json_s2 = to_json(&s2).unwrap();
+        assert!(
+            !json_s2.contains("\"first_user_preview\""),
+            "None preview should be omitted in JSON: {json_s2}"
+        );
     }
 }

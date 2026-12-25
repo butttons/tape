@@ -472,6 +472,7 @@ fn ensure_session(
         machine_id: ctx.machine_id.clone(),
         started_at,
         meta: header_meta(header),
+        first_user_preview: None,
     };
     let added = db.insert_session(&row)?;
     Ok((

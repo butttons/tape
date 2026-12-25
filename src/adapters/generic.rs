@@ -296,6 +296,7 @@ impl GenericState<'_> {
             machine_id: self.ctx.machine_id.clone(),
             started_at,
             meta: session_meta(record),
+            first_user_preview: None,
         };
         let added = self.db.insert_session(&row)?;
         if added {

@@ -373,6 +373,7 @@ impl<'a> ClaudeState<'a> {
             } else {
                 None
             },
+            first_user_preview: None,
         };
         let added = self.db.insert_session(&row)?;
         if added {

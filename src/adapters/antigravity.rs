@@ -633,6 +633,7 @@ impl<'a> SessionState<'a> {
             machine_id: ctx.machine_id.clone(),
             started_at: started_at(),
             meta: session_meta(hint.as_ref()),
+            first_user_preview: None,
         };
         if db.insert_session(&row)? {
             stats.sessions_added += 1;

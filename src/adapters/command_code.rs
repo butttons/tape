@@ -226,6 +226,7 @@ fn ensure_session(
         machine_id: ctx.machine_id.clone(),
         started_at: spec.started_at,
         meta: spec.meta,
+        first_user_preview: None,
     })?;
     if added {
         stats.sessions_added += 1;

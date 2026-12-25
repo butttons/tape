@@ -958,6 +958,7 @@ mod tests {
             machine_id: "test-machine".to_string(),
             started_at: 1_700_000_000_000,
             meta: None,
+            first_user_preview: None,
         }
     }
 

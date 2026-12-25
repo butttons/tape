@@ -156,11 +156,8 @@ pub fn collect_status(
         let (remote_reachable, error, projects) = match remote_listing {
             Ok(keys) => {
                 any_reachable = true;
-                let projects = compute_project_pull_status(
-                    &keys,
-                    &pull_cursors,
-                    repo_filter.as_deref(),
-                );
+                let projects =
+                    compute_project_pull_status(&keys, &pull_cursors, repo_filter.as_deref());
                 (true, None, projects)
             }
             Err(err) => (false, Some(format!("{err:#}")), Vec::new()),

@@ -17,7 +17,8 @@ lesson should outlive the session.
 | Situation | Call |
 | --- | --- |
 | Session start, PR review, unfamiliar area | `context` with the files in play |
-| "Did we hit this error before?" | `search` then `get <id> --around 4` |
+| "Did we hit this error before?" | `diagnose "<error>"` or `search` then `get <id> --around 4` |
+| "Who touched this file recently?" | `history <file>` |
 | A gotcha or convention must stick | `pin` (personal) or `pin --team` |
 | An existing rule is now wrong | `supersede <id> "<new rule>"` |
 | A rule should reach teammates | `promote <id>` then `sync --rules-only --push` |
@@ -33,9 +34,9 @@ files, forbidden APIs, review conventions.
 If the `tape` MCP server is connected, prefer its tools (same semantics, no
 shell quoting):
 
-`tape_context`, `tape_search`, `tape_get`, `tape_list`, `tape_pin`,
-`tape_supersede`, `tape_unpin`, `tape_promote`, `tape_notes`, `tape_sql`,
-`tape_sync`, `tape_link`
+`tape_context`, `tape_search`, `tape_get`, `tape_history`, `tape_diagnose`,
+`tape_list`, `tape_pin`, `tape_supersede`, `tape_unpin`, `tape_promote`,
+`tape_notes`, `tape_sql`, `tape_sync`, `tape_link`
 
 The MCP server also exposes:
 
@@ -49,8 +50,9 @@ The MCP server also exposes:
   `tape://stats` (`application/json` DB counts, harnesses, and repos).
 
 In a shell, use the CLI: `tape context`, `tape search`, `tape get`,
-`tape list`, `tape pin`, `tape supersede`, `tape unpin`, `tape promote`,
-`tape notes`, `tape sql`, `tape sync`, `tape link`, `tape ingest`.
+`tape history`, `tape diagnose`, `tape list`, `tape pin`, `tape supersede`,
+`tape unpin`, `tape promote`, `tape notes`, `tape sql`, `tape sync`,
+`tape link`, `tape ingest`.
 
 Read commands run a local transcript ingest first. Add `--no-sync` (CLI) or
 `"no_sync": true` (MCP tools) when rapid-firing several queries back to back.
@@ -76,6 +78,8 @@ cheap way to see what is pinned.
 tape search "wrangler deploy"
 tape get 0192abcd --around 4
 tape search --tools "ENOENT package.json"
+tape history src/commands.rs
+tape diagnose "cargo test"
 tape list --tree <root_session_id>
 ```
 
@@ -104,13 +108,24 @@ Rules are append-only: nothing is edited or deleted, so `promote`,
 ```sh
 tape sql "SELECT role, count(*) FROM messages GROUP BY role"
 tape sql "SELECT name, args ->> '$.path' AS path FROM tool_calls WHERE name = 'write'"
+tape sql --no-truncate "SELECT sql FROM sqlite_master WHERE type = 'table'"
 tape sql "SELECT content, repo_slug FROM active_notes"
 tape sql "SELECT rel, dst_id FROM edges WHERE rel = 'applies_to_glob'"
 ```
 
-Useful tables: `sessions`, `messages`, `tool_calls` (JSONB `args`), `notes`,
-`edges`, and the `active_notes` view (hides tombstoned and superseded notes).
-Writes are refused; this path is always read-only.
+Schema (all timestamps are Unix epoch milliseconds UTC integers; JSONB columns
+`args` and `meta` support `args ->> '$.key'` or `json(col)`):
+
+- `sessions(id, parent_session_id, root_session_id, parent_tool_call_id, agent_name, harness, native_id, repo_slug, project_path, git_branch, author_id, machine_id, started_at, meta)`
+- `messages(id, session_id, parent_id, role, content, author_id, machine_id, timestamp, meta)`
+- `tool_calls(id, session_id, message_id, name, args, output, is_error, author_id, machine_id, timestamp)`
+- `notes(id, content, scope, repo_slug, source_msg_id, supersedes_id, is_tombstone, author_id, machine_id, created_at)`
+- `active_notes` (view with same columns as `notes`, hiding tombstoned and superseded notes)
+- `edges(id, src_id, rel, dst_id, scope, author_id, machine_id, created_at)`
+
+Use `--no-truncate` (CLI) or `"no_truncate": true` / `"format": "json" | "tsv"`
+(MCP `tape_sql`) when full cell values are needed. Writes are refused; this
+path is always read-only.
 
 ### CI code review
 

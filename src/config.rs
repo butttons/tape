@@ -199,6 +199,26 @@ impl HarnessPaths {
     }
 }
 
+/// Default maximum byte length stored for a single `tool_calls.output`.
+pub const DEFAULT_MAX_TOOL_OUTPUT_BYTES: usize = 32 * 1024;
+
+/// Optional ingest configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IngestConfig {
+    /// Maximum byte length stored for `tool_calls.output` on ingest.
+    /// `0` disables truncation (unlimited). Defaults to 32 KiB (32768).
+    pub max_tool_output_bytes: usize,
+}
+
+impl Default for IngestConfig {
+    fn default() -> Self {
+        Self {
+            max_tool_output_bytes: DEFAULT_MAX_TOOL_OUTPUT_BYTES,
+        }
+    }
+}
+
 /// The whole tape configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -208,6 +228,7 @@ pub struct Config {
     /// Machine identity; rows from other machines are never re-pushed.
     pub machine_id: String,
     pub db_path: PathBuf,
+    pub ingest: IngestConfig,
     pub harness_paths: HarnessPaths,
     pub remotes: BTreeMap<String, RemoteConfig>,
 }
@@ -226,6 +247,7 @@ impl Default for Config {
             db_path: env_nonempty("TAPE_DB_PATH")
                 .map(PathBuf::from)
                 .unwrap_or_else(default_db_path),
+            ingest: IngestConfig::default(),
             harness_paths: HarnessPaths::default(),
             remotes: BTreeMap::new(),
         }
@@ -969,5 +991,25 @@ mod tests {
         );
         assert_eq!(sanitize_machine_id("  "), "local");
         assert_eq!(sanitize_machine_id("BOX-1"), "box-1");
+    }
+
+    #[test]
+    fn ingest_max_tool_output_bytes_defaults_and_overrides() {
+        let default_cfg = Config::default();
+        assert_eq!(
+            default_cfg.ingest.max_tool_output_bytes,
+            DEFAULT_MAX_TOOL_OUTPUT_BYTES
+        );
+        assert_eq!(DEFAULT_MAX_TOOL_OUTPUT_BYTES, 32_768);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        write(&path, "[ingest]\nmax_tool_output_bytes = 4096\n");
+        let cfg = Config::load(Some(&path), None).unwrap();
+        assert_eq!(cfg.ingest.max_tool_output_bytes, 4096);
+
+        write(&path, "[ingest]\nmax_tool_output_bytes = 0\n");
+        let unlimited = Config::load(Some(&path), None).unwrap();
+        assert_eq!(unlimited.ingest.max_tool_output_bytes, 0);
     }
 }
