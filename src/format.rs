@@ -269,15 +269,37 @@ fn push_tree_line<'a>(
     }
 }
 
+/// Maximum characters of rule content emitted per rule in SessionStart hooks.
+pub const HOOK_RULE_MAX_CHARS: usize = 600;
+
+/// Maximum total characters across all rendered rule lines in SessionStart hooks.
+pub const HOOK_TOTAL_MAX_CHARS: usize = 4000;
+
 /// Render matched rules as a compact, bounded bullet list for SessionStart hooks.
+///
+/// Caps each rule's content at [`HOOK_RULE_MAX_CHARS`] characters and stops once
+/// either `max_rules` or [`HOOK_TOTAL_MAX_CHARS`] is reached (always emitting at
+/// least one rule if any matched).
 ///
 /// Returns an empty string when there are no matching rules or `max_rules == 0`.
 pub fn render_hook_rules(rules: &[MatchedRule], max_rules: usize) -> String {
+    render_hook_rules_with_budget(rules, max_rules, HOOK_TOTAL_MAX_CHARS)
+}
+
+/// Like [`render_hook_rules`], with an explicit total character budget across
+/// the rendered rule lines.
+pub fn render_hook_rules_with_budget(
+    rules: &[MatchedRule],
+    max_rules: usize,
+    max_total_chars: usize,
+) -> String {
     if rules.is_empty() || max_rules == 0 {
         return String::new();
     }
     let mut lines = Vec::with_capacity(rules.len().min(max_rules) + 2);
     lines.push("Pinned rules (tape):".to_string());
+    let mut emitted = 0usize;
+    let mut used_chars = 0usize;
     for rule in rules.iter().take(max_rules) {
         let mut line = format!("- [{}]", rule.note.scope);
         if !rule.globs.is_empty() {
@@ -287,13 +309,19 @@ pub fn render_hook_rules(rules: &[MatchedRule], max_rules: usize) -> String {
             line.push_str(&format!(" [tool: {}]", rule.tools.join(", ")));
         }
         line.push(' ');
-        line.push_str(&one_line(&rule.note.content, 240));
+        line.push_str(&one_line(&rule.note.content, HOOK_RULE_MAX_CHARS));
+        let line_chars = line.chars().count();
+        if emitted > 0 && used_chars.saturating_add(line_chars) > max_total_chars {
+            break;
+        }
+        used_chars = used_chars.saturating_add(line_chars);
+        emitted += 1;
         lines.push(line);
     }
-    if rules.len() > max_rules {
+    if rules.len() > emitted {
         lines.push(format!(
             "- ... ({} more; run `tape notes`)",
-            rules.len() - max_rules
+            rules.len() - emitted
         ));
     }
     lines.join("\n")
@@ -611,5 +639,82 @@ mod tests {
         assert!(lines[0].ends_with("use pnpm"));
         assert!(lines[1].starts_with("[team] (note-b) [global]"));
         assert_eq!(render_notes(&[], &edges), "no notes");
+    }
+
+    #[test]
+    fn hook_rules_preserve_up_to_600_chars_and_truncate_above() {
+        let len_400 = "a".repeat(400);
+        let len_650 = "b".repeat(650);
+        let rules = vec![
+            crate::context::MatchedRule {
+                note: note("r1", "personal", None, &len_400),
+                matched_globs: Vec::new(),
+                matched_tools: Vec::new(),
+                globs: Vec::new(),
+                tools: Vec::new(),
+            },
+            crate::context::MatchedRule {
+                note: note("r2", "personal", None, &len_650),
+                matched_globs: Vec::new(),
+                matched_tools: Vec::new(),
+                globs: Vec::new(),
+                tools: Vec::new(),
+            },
+        ];
+        let rendered = render_hook_rules(&rules, 10);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(
+            lines[1].contains(&len_400),
+            "400-char rule must not be truncated at 240 chars"
+        );
+        assert!(
+            !lines[1].ends_with("..."),
+            "400-char rule must remain intact"
+        );
+        assert!(
+            lines[2].ends_with("..."),
+            "650-char rule must be truncated at 600 chars"
+        );
+        assert!(
+            !lines[2].contains(&len_650),
+            "650-char rule must not be emitted in full"
+        );
+        let prefix = "- [personal] ";
+        let content_part = lines[2].strip_prefix(prefix).unwrap();
+        assert_eq!(content_part.chars().count(), HOOK_RULE_MAX_CHARS);
+    }
+
+    #[test]
+    fn hook_rules_respect_total_char_budget_and_emit_at_least_one() {
+        let content = "x".repeat(550);
+        let rules: Vec<crate::context::MatchedRule> = (0..10)
+            .map(|i| crate::context::MatchedRule {
+                note: note(&format!("r{i}"), "personal", None, &content),
+                matched_globs: Vec::new(),
+                matched_tools: Vec::new(),
+                globs: Vec::new(),
+                tools: Vec::new(),
+            })
+            .collect();
+
+        // 10 * (~563 chars) > 4000, so should emit 7 rules + "... (3 more; run `tape notes`)"
+        let rendered = render_hook_rules(&rules, 20);
+        assert!(rendered.contains("run `tape notes`"));
+        let rule_lines: Vec<&str> = rendered
+            .lines()
+            .filter(|l| l.starts_with("- [personal]"))
+            .collect();
+        assert_eq!(rule_lines.len(), 7);
+        assert!(rendered.contains("- ... (3 more; run `tape notes`)"));
+
+        // Budget smaller than a single rule must still emit at least 1 rule.
+        let tiny_budget = render_hook_rules_with_budget(&rules, 20, 50);
+        let tiny_lines: Vec<&str> = tiny_budget
+            .lines()
+            .filter(|l| l.starts_with("- [personal]"))
+            .collect();
+        assert_eq!(tiny_lines.len(), 1);
+        assert!(tiny_budget.contains("- ... (9 more; run `tape notes`)"));
     }
 }

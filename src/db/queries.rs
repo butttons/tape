@@ -551,11 +551,28 @@ impl Db {
     /// Active (non-tombstoned, non-superseded) notes.
     ///
     /// With `repo_slug`, returns notes scoped to that repo plus global notes
-    /// (`repo_slug IS NULL`).
+    /// (`repo_slug IS NULL`). With `None`, returns all active notes across
+    /// every repo (used by `tape notes`).
     pub fn list_active_notes(&self, repo_slug: Option<&str>) -> Result<Vec<NoteRow>> {
         let sql = format!(
             "SELECT {NOTE_COLS} FROM active_notes
              WHERE (?1 IS NULL OR repo_slug IS NULL OR repo_slug = ?1)
+             ORDER BY created_at DESC, id DESC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![repo_slug], NoteRow::from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Active (non-tombstoned, non-superseded) notes visible in a context.
+    ///
+    /// With `Some(slug)`, returns global notes (`repo_slug IS NULL`) plus notes
+    /// scoped to `slug`. With `None`, returns ONLY global notes — in SQLite
+    /// `repo_slug = NULL` is falsy, so notes belonging to other repos never leak.
+    pub fn list_active_notes_for_context(&self, repo_slug: Option<&str>) -> Result<Vec<NoteRow>> {
+        let sql = format!(
+            "SELECT {NOTE_COLS} FROM active_notes
+             WHERE (repo_slug IS NULL OR repo_slug = ?1)
              ORDER BY created_at DESC, id DESC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
@@ -1582,6 +1599,27 @@ mod tests {
         let other = db.list_active_notes(Some("github.com/other/repo")).unwrap();
         assert_eq!(other.len(), 1);
         assert_eq!(other[0].id, "n-e");
+
+        // Context query with None must only return global notes (no repo leaks).
+        let ctx_none = db.list_active_notes_for_context(None).unwrap();
+        assert_eq!(ctx_none.len(), 1);
+        assert_eq!(ctx_none[0].id, "n-e");
+
+        // Context query with a repo returns global + that repo only.
+        let mut other_repo_note = note("n-f", "other repo only");
+        other_repo_note.repo_slug = Some("github.com/other/repo".to_string());
+        db.insert_note(&other_repo_note).unwrap();
+        let ctx_acme = db
+            .list_active_notes_for_context(Some("github.com/acme/tape"))
+            .unwrap();
+        let ids: Vec<&str> = ctx_acme.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&"n-d"));
+        assert!(ids.contains(&"n-e"));
+        assert!(!ids.contains(&"n-f"));
+
+        // `tape notes` (list_active_notes(None)) still returns all 3 active notes.
+        assert_eq!(db.list_active_notes(None).unwrap().len(), 3);
     }
 
     #[test]

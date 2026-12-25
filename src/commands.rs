@@ -599,7 +599,16 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
                     }
                     return Ok(());
                 };
-                let cwd = cwd.clone().or_else(|| std::env::current_dir().ok());
+                let cwd = cwd
+                    .clone()
+                    .or_else(|| {
+                        if repo.is_none() {
+                            context::read_hook_cwd_from_stdin()
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| std::env::current_dir().ok());
                 let Ok(report) = context::resolve_context(
                     &db,
                     &ContextOptions {
@@ -1569,6 +1578,90 @@ mod tests {
             .rules
             .iter()
             .any(|rule| rule.note.content == "rustfmt"));
+    }
+
+    #[test]
+    fn hook_context_without_repo_excludes_repo_notes_while_notes_lists_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let non_git = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+
+        run(
+            &config,
+            Command::Pin {
+                rule: "global rule".to_string(),
+                glob: vec![],
+                tool: vec![],
+                repo: None,
+                global: true,
+                team: false,
+                from: None,
+            },
+        )
+        .unwrap();
+        run(
+            &config,
+            Command::Pin {
+                rule: "repo a rule".to_string(),
+                glob: vec![],
+                tool: vec![],
+                repo: Some("github.com/a/b".to_string()),
+                global: false,
+                team: false,
+                from: None,
+            },
+        )
+        .unwrap();
+        run(
+            &config,
+            Command::Pin {
+                rule: "repo c rule".to_string(),
+                glob: vec![],
+                tool: vec![],
+                repo: Some("github.com/c/d".to_string()),
+                global: false,
+                team: false,
+                from: None,
+            },
+        )
+        .unwrap();
+
+        // `tape notes` (no repo filter) still returns all 3 notes.
+        assert_eq!(active_notes(&config).len(), 3);
+
+        // `context --hook` with no repo and non-git cwd only matches global.
+        let db = open(&config);
+        let none_report = context::resolve_context(
+            &db,
+            &ContextOptions {
+                cwd: Some(non_git.path().to_path_buf()),
+                rules_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(none_report.rules.len(), 1);
+        assert_eq!(none_report.rules[0].note.content, "global rule");
+
+        // `context --hook` with explicit repo matches global + that repo only.
+        let ab_report = context::resolve_context(
+            &db,
+            &ContextOptions {
+                repo: Some("github.com/a/b".to_string()),
+                rules_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ab_contents: Vec<&str> = ab_report
+            .rules
+            .iter()
+            .map(|r| r.note.content.as_str())
+            .collect();
+        assert_eq!(ab_contents.len(), 2);
+        assert!(ab_contents.contains(&"global rule"));
+        assert!(ab_contents.contains(&"repo a rule"));
+        assert!(!ab_contents.contains(&"repo c rule"));
     }
 
     #[test]

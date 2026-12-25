@@ -284,13 +284,63 @@ fn normalize_files(files: &[String], cwd: Option<&Path>) -> Vec<String> {
     out
 }
 
+/// Extract a working directory from a hook JSON payload (e.g. Claude Code's
+/// `{"cwd": "..."}` or Antigravity's `{"workspace": "..."}` /
+/// `{"workspacePaths": ["..."]}`).
+pub fn parse_hook_cwd_from_json(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    for key in ["cwd", "workspace", "workspace_dir"] {
+        if let Some(path) = value.get(key).and_then(|v| v.as_str()) {
+            let p = path.trim();
+            if !p.is_empty() {
+                return Some(PathBuf::from(p));
+            }
+        }
+    }
+    if let Some(arr) = value.get("workspacePaths").and_then(|v| v.as_array()) {
+        if let Some(first) = arr.iter().find_map(|v| v.as_str()) {
+            let p = first.trim();
+            if !p.is_empty() {
+                return Some(PathBuf::from(p));
+            }
+        }
+    }
+    None
+}
+
+/// Best-effort non-blocking read of a hook `cwd` from stdin when stdin is not
+/// a TTY. Waits at most 50ms so an open idle pipe never stalls SessionStart.
+pub fn read_hook_cwd_from_stdin() -> Option<PathBuf> {
+    use std::io::{IsTerminal, Read};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    if std::io::stdin().is_terminal() {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = String::new();
+        // Cap read to 64 KiB so a huge unexpected payload cannot waste memory.
+        let mut stdin = std::io::stdin().take(64 * 1024);
+        let _ = stdin.read_to_string(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let raw = rx.recv_timeout(Duration::from_millis(50)).ok()?;
+    parse_hook_cwd_from_json(&raw)
+}
+
 fn match_rules(
     db: &Db,
     repo_slug: Option<&str>,
     files: &[String],
     tools: &[String],
 ) -> Result<Vec<MatchedRule>> {
-    let notes = db.list_active_notes(repo_slug)?;
+    let notes = db.list_active_notes_for_context(repo_slug)?;
     let mut matched = Vec::new();
 
     for note in notes {
@@ -785,5 +835,70 @@ mod tests {
             .as_str()
             .unwrap();
         assert_eq!(msg, plain);
+    }
+
+    #[test]
+    fn context_without_repo_returns_only_global_notes() {
+        let non_git = tempfile::tempdir().unwrap();
+        let db = Db::open_in_memory().unwrap();
+        make_note(&db, "global", "global rule", "personal", None);
+        make_note(
+            &db,
+            "repo-a",
+            "repo a rule",
+            "personal",
+            Some("github.com/a/b"),
+        );
+        make_note(
+            &db,
+            "repo-c",
+            "repo c rule",
+            "personal",
+            Some("github.com/c/d"),
+        );
+
+        let report_none = resolve_context(
+            &db,
+            &ContextOptions {
+                cwd: Some(non_git.path().to_path_buf()),
+                rules_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(report_none.repo_slug.is_none());
+        assert_eq!(rule_ids(&report_none), vec!["global".to_string()]);
+
+        let report_ab = resolve_context(
+            &db,
+            &ContextOptions {
+                repo: Some("github.com/a/b".to_string()),
+                rules_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut ids = rule_ids(&report_ab);
+        ids.sort();
+        assert_eq!(ids, vec!["global".to_string(), "repo-a".to_string()]);
+    }
+
+    #[test]
+    fn parse_hook_cwd_handles_common_json_shapes() {
+        assert_eq!(
+            parse_hook_cwd_from_json(r#"{"cwd":"/tmp/repo"}"#),
+            Some(PathBuf::from("/tmp/repo"))
+        );
+        assert_eq!(
+            parse_hook_cwd_from_json(r#"{"workspace":"/tmp/ws"}"#),
+            Some(PathBuf::from("/tmp/ws"))
+        );
+        assert_eq!(
+            parse_hook_cwd_from_json(r#"{"workspacePaths":["/tmp/first","/tmp/second"]}"#),
+            Some(PathBuf::from("/tmp/first"))
+        );
+        assert_eq!(parse_hook_cwd_from_json(""), None);
+        assert_eq!(parse_hook_cwd_from_json("{}"), None);
+        assert_eq!(parse_hook_cwd_from_json("not json"), None);
     }
 }
