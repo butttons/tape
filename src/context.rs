@@ -21,7 +21,10 @@ use globset::{GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
 
 use crate::config::detect_repo_info;
-use crate::db::{Db, ListSessionsFilter, NoteRow, SearchFilter, SearchHit, SessionRow, KIND_NOTE};
+use crate::db::{
+    Db, FileHistoryEntry, ListSessionsFilter, NoteRow, SearchFilter, SearchHit, SessionRow,
+    KIND_NOTE,
+};
 use crate::format::{self, REL_APPLIES_TO_GLOB, REL_APPLIES_TO_TOOL};
 
 /// What to include in the generated context block.
@@ -106,6 +109,9 @@ pub struct ContextReport {
     pub files: Vec<String>,
     pub rules: Vec<MatchedRule>,
     pub sessions: Vec<SessionRow>,
+    /// Recent sessions that touched any of `files` (populated when `files` is
+    /// non-empty and `!opts.rules_only`).
+    pub file_sessions: Vec<FileHistoryEntry>,
     pub hits: Vec<SearchHit>,
     /// The rendered text block ([`build`] returns exactly this).
     pub text: String,
@@ -206,6 +212,16 @@ pub fn resolve_context(db: &Db, opts: &ContextOptions) -> Result<ContextReport> 
         })?;
         blocks.push(format::render_sessions(&sessions));
         report.sessions = sessions;
+    }
+
+    if !files.is_empty() && !opts.rules_only {
+        let file_sessions = db.recent_sessions_for_files(&files, repo_slug.as_deref(), 3)?;
+        if !file_sessions.is_empty() {
+            let mut block = String::from("## recent sessions touching these files\n");
+            block.push_str(&format::render_context_file_sessions(&file_sessions));
+            blocks.push(block);
+            report.file_sessions = file_sessions;
+        }
     }
 
     report.rules = match_rules(
@@ -1289,5 +1305,67 @@ mod tests {
             Some("abc_1-2".to_string())
         );
         assert_eq!(sanitize_session_key("///"), None);
+    }
+
+    #[test]
+    fn context_files_enriches_with_recent_touched_sessions() {
+        let db = Db::open_in_memory().unwrap();
+        for (i, ts) in [(1, 1000), (2, 2000), (3, 3000), (4, 4000)] {
+            let sid = format!("sess-{i}");
+            db.insert_session(&SessionRow {
+                id: sid.clone(),
+                parent_session_id: None,
+                root_session_id: None,
+                parent_tool_call_id: None,
+                agent_name: None,
+                harness: "pi".to_string(),
+                native_id: None,
+                repo_slug: Some(REPO.to_string()),
+                project_path: "/tmp/tape".to_string(),
+                git_branch: None,
+                author_id: "alice".to_string(),
+                machine_id: "m1".to_string(),
+                started_at: ts,
+                meta: None,
+            })
+            .unwrap();
+            db.insert_message(&MessageRow {
+                id: format!("msg-{i}"),
+                session_id: sid.clone(),
+                parent_id: None,
+                role: "user".to_string(),
+                content: format!("worked on commands in {i}"),
+                author_id: "alice".to_string(),
+                machine_id: "m1".to_string(),
+                timestamp: ts,
+                meta: None,
+            })
+            .unwrap();
+            make_edge(&db, &sid, "touched_file", "src/commands.rs");
+        }
+
+        let report = resolve_context(&db, &context_opts(&["src/commands.rs"], &[])).unwrap();
+        assert_eq!(report.file_sessions.len(), 3);
+        assert_eq!(report.file_sessions[0].session_id, "sess-4");
+        assert!(report
+            .text
+            .contains("## recent sessions touching these files"));
+        assert!(report.text.contains("worked on commands in 4"));
+
+        // rules_only must skip file_sessions lookup completely.
+        let rules_only = resolve_context(
+            &db,
+            &ContextOptions {
+                repo: Some(REPO.to_string()),
+                files: vec!["src/commands.rs".to_string()],
+                rules_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(rules_only.file_sessions.is_empty());
+        assert!(!rules_only
+            .text
+            .contains("recent sessions touching these files"));
     }
 }

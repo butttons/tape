@@ -17,7 +17,8 @@ lesson should outlive the session.
 | Situation | Call |
 | --- | --- |
 | Session start, PR review, unfamiliar area | `context` with the files in play |
-| "Did we hit this error before?" | `search` then `get <id> --around 4` |
+| "Did we hit this error before?" | `diagnose "<error>"` or `search` then `get <id> --around 4` |
+| "Who touched this file recently?" | `history <file>` |
 | A gotcha or convention must stick | `pin` (personal) or `pin --team` |
 | An existing rule is now wrong | `supersede <id> "<new rule>"` |
 | A rule should reach teammates | `promote <id>` then `sync --rules-only --push` |
@@ -33,9 +34,9 @@ files, forbidden APIs, review conventions.
 If the `tape` MCP server is connected, prefer its tools (same semantics, no
 shell quoting):
 
-`tape_context`, `tape_search`, `tape_get`, `tape_list`, `tape_pin`,
-`tape_supersede`, `tape_unpin`, `tape_promote`, `tape_notes`, `tape_sql`,
-`tape_sync`, `tape_link`
+`tape_context`, `tape_search`, `tape_get`, `tape_history`, `tape_diagnose`,
+`tape_list`, `tape_pin`, `tape_supersede`, `tape_unpin`, `tape_promote`,
+`tape_notes`, `tape_sql`, `tape_sync`, `tape_link`
 
 The MCP server also exposes:
 
@@ -49,8 +50,9 @@ The MCP server also exposes:
   `tape://stats` (`application/json` DB counts, harnesses, and repos).
 
 In a shell, use the CLI: `tape context`, `tape search`, `tape get`,
-`tape list`, `tape pin`, `tape supersede`, `tape unpin`, `tape promote`,
-`tape notes`, `tape sql`, `tape sync`, `tape link`, `tape ingest`.
+`tape history`, `tape diagnose`, `tape list`, `tape pin`, `tape supersede`,
+`tape unpin`, `tape promote`, `tape notes`, `tape sql`, `tape sync`,
+`tape link`, `tape ingest`.
 
 Read commands run a local transcript ingest first. Add `--no-sync` (CLI) or
 `"no_sync": true` (MCP tools) when rapid-firing several queries back to back.
@@ -76,6 +78,8 @@ cheap way to see what is pinned.
 tape search "wrangler deploy"
 tape get 0192abcd --around 4
 tape search --tools "ENOENT package.json"
+tape history src/commands.rs
+tape diagnose "cargo test"
 tape list --tree <root_session_id>
 ```
 

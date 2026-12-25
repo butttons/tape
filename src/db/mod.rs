@@ -256,6 +256,46 @@ pub struct SearchFilter {
     pub limit: Option<usize>,
 }
 
+/// One session that touched a requested file (via `touched_file` edges).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileHistoryEntry {
+    pub session_id: String,
+    pub started_at: i64,
+    pub harness: String,
+    pub repo_slug: Option<String>,
+    pub git_branch: Option<String>,
+    pub matched_files: Vec<String>,
+    pub first_user_message: Option<String>,
+}
+
+/// Filters for `tape history`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FileHistoryFilter {
+    pub file: String,
+    pub repo: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// One past session that hit a similar error or failed command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnoseEntry {
+    pub session_id: String,
+    pub timestamp: i64,
+    pub harness: String,
+    pub repo_slug: Option<String>,
+    pub tool_name: Option<String>,
+    pub failure_snippet: String,
+    pub resolution_snippet: Option<String>,
+}
+
+/// Filters for `tape diagnose`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiagnoseFilter {
+    pub query: String,
+    pub repo: Option<String>,
+    pub limit: Option<usize>,
+}
+
 /// Bundle returned by [`Db::get_session_with_data`]:
 /// `(session, messages, tool_calls, edges)`.
 pub type SessionBundle = (SessionRow, Vec<MessageRow>, Vec<ToolCallRow>, Vec<EdgeRow>);

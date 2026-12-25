@@ -953,7 +953,7 @@ fn mcp_stdio_round_trip() {
     assert!(init["result"]["capabilities"]["tools"].is_object());
 
     let tools = responses[&2]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 14);
     let names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
@@ -962,6 +962,8 @@ fn mcp_stdio_round_trip() {
         "tape_context",
         "tape_search",
         "tape_get",
+        "tape_history",
+        "tape_diagnose",
         "tape_list",
         "tape_pin",
         "tape_supersede",

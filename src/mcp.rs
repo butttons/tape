@@ -8,9 +8,10 @@
 //! that read line-by-line never wait on a buffer.
 //!
 //! The server exposes:
-//!   * 12 tools mirroring the CLI: `tape_context`, `tape_search`, `tape_get`,
-//!     `tape_list`, `tape_pin`, `tape_supersede`, `tape_unpin`, `tape_promote`,
-//!     `tape_notes`, `tape_sql`, `tape_sync`, `tape_link`.
+//!   * 14 tools mirroring the CLI: `tape_context`, `tape_search`, `tape_get`,
+//!     `tape_history`, `tape_diagnose`, `tape_list`, `tape_pin`,
+//!     `tape_supersede`, `tape_unpin`, `tape_promote`, `tape_notes`,
+//!     `tape_sql`, `tape_sync`, `tape_link`.
 //!   * 4 prompts: `tape_recall`, `tape_pin_rule`, `tape_session_recap`,
 //!     `tape_review_rules`.
 //!   * 4 read-only resources: `tape://guide`, `tape://rules`,
@@ -46,7 +47,10 @@ use crate::commands::{
 };
 use crate::config::Config;
 use crate::context::{self, ContextOptions};
-use crate::db::{deterministic_id, Db, EdgeRow, ListSessionsFilter, NoteRow, SearchFilter};
+use crate::db::{
+    deterministic_id, Db, DiagnoseFilter, EdgeRow, FileHistoryFilter, ListSessionsFilter, NoteRow,
+    SearchFilter,
+};
 use crate::format::{self, REL_LINKED_COMMIT};
 use crate::sync::{self, SyncOptions};
 
@@ -309,6 +313,8 @@ fn call_tool(name: &str, args: &Value, config: &Config, default_no_sync: bool) -
         "tape_context" => tool_context(&args, config, default_no_sync),
         "tape_search" => tool_search(&args, config, default_no_sync),
         "tape_get" => tool_get(&args, config, default_no_sync),
+        "tape_history" => tool_history(&args, config, default_no_sync),
+        "tape_diagnose" => tool_diagnose(&args, config, default_no_sync),
         "tape_list" => tool_list(&args, config, default_no_sync),
         "tape_pin" => tool_pin(&args, config),
         "tape_supersede" => tool_supersede(&args, config),
@@ -475,6 +481,28 @@ fn tool_get(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result<S
         Some(result) => Ok(render_get(&result)),
         None => bail!("no item matching id or prefix {id}"),
     }
+}
+
+fn tool_history(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result<String> {
+    let no_sync = args.bool_or("no_sync", default_no_sync)?;
+    let db = open_db(config, no_sync)?;
+    let entries = db.file_history(&FileHistoryFilter {
+        file: args.required_str("file")?,
+        repo: args.optional_str("repo")?,
+        limit: Some(args.usize_or("limit", 10)?),
+    })?;
+    Ok(format::render_file_history(&entries))
+}
+
+fn tool_diagnose(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result<String> {
+    let no_sync = args.bool_or("no_sync", default_no_sync)?;
+    let db = open_db(config, no_sync)?;
+    let entries = db.diagnose(&DiagnoseFilter {
+        query: args.required_str("query")?,
+        repo: args.optional_str("repo")?,
+        limit: Some(args.usize_or("limit", 8)?),
+    })?;
+    Ok(format::render_diagnose_entries(&entries))
 }
 
 fn tool_list(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result<String> {
@@ -852,6 +880,60 @@ fn tool_definitions() -> Value {
                     }
                 },
                 "required": ["id"]
+            }
+        },
+        {
+            "name": "tape_history",
+            "description": "Show recent sessions that touched a file (via touched_file edges). Matches exact paths, suffixes (%/<file>), or falls back to substring matching.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": {
+                        "type": "string",
+                        "description": "File path, relative path, or suffix/substring to match."
+                    },
+                    "repo": {
+                        "type": "string",
+                        "description": "Restrict to one repository (full slug or trailing segment)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum sessions (default 10)."
+                    },
+                    "no_sync": {
+                        "type": "boolean",
+                        "description": "Skip the automatic local transcript ingest."
+                    }
+                },
+                "required": ["file"]
+            }
+        },
+        {
+            "name": "tape_diagnose",
+            "description": "Search past sessions that hit a similar error or failed command (failed_cmd edges and errored tool calls), returning the error snippet and the following assistant message (resolution/diagnosis).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Error text, command fragment, or diagnostic query."
+                    },
+                    "repo": {
+                        "type": "string",
+                        "description": "Restrict to one repository (full slug or trailing segment)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum sessions (default 8)."
+                    },
+                    "no_sync": {
+                        "type": "boolean",
+                        "description": "Skip the automatic local transcript ingest."
+                    }
+                },
+                "required": ["query"]
             }
         },
         {
@@ -1505,9 +1587,9 @@ const TAPE_GUIDE: &str = r#"# tape MCP Guide
 `tape` is local-first memory for coding agents: searchable transcripts from
 supported harnesses plus append-only pinned rules (personal or team scoped).
 
-## Tools (12)
+## Tools (14)
 
-- **Context & recall:** `tape_context`, `tape_search`, `tape_get`, `tape_list`
+- **Context & recall:** `tape_context`, `tape_search`, `tape_get`, `tape_history`, `tape_diagnose`, `tape_list`
 - **Rules (append-only):** `tape_pin`, `tape_supersede`, `tape_unpin`, `tape_promote`, `tape_notes`
 - **Analytics, sync & links:** `tape_sql` (read-only), `tape_sync`, `tape_link`
 
@@ -2012,7 +2094,7 @@ mod tests {
         let responses = run_session(&config, &[request(1, "tools/list", json!({}))]);
 
         let tools = responses[0]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 14);
 
         let mut names: Vec<&str> = tools
             .iter()
@@ -2023,7 +2105,9 @@ mod tests {
             names,
             vec![
                 "tape_context",
+                "tape_diagnose",
                 "tape_get",
+                "tape_history",
                 "tape_link",
                 "tape_list",
                 "tape_notes",
@@ -2898,5 +2982,91 @@ mod tests {
             assert_eq!(response["error"]["code"], json!(-32603), "{response}");
             assert!(response.get("result").is_none());
         }
+    }
+
+    #[test]
+    fn history_and_diagnose_tools_return_expected_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        seed_session(&config);
+        {
+            let db = Db::open(&config.db_path).unwrap();
+            db.insert_edge(&EdgeRow {
+                id: "e-hist-1".to_string(),
+                src_id: "s1".to_string(),
+                rel: "touched_file".to_string(),
+                dst_id: "src/lib.rs".to_string(),
+                scope: "personal".to_string(),
+                author_id: "alice".to_string(),
+                machine_id: "m1".to_string(),
+                created_at: 1_700_000_000_300,
+            })
+            .unwrap();
+            db.insert_edge(&EdgeRow {
+                id: "e-diag-1".to_string(),
+                src_id: "s1".to_string(),
+                rel: "failed_cmd".to_string(),
+                dst_id: "cargo test --locked".to_string(),
+                scope: "personal".to_string(),
+                author_id: "alice".to_string(),
+                machine_id: "m1".to_string(),
+                created_at: 1_700_000_000_400,
+            })
+            .unwrap();
+            db.insert_message(&MessageRow {
+                id: "m-fix".to_string(),
+                session_id: "s1".to_string(),
+                parent_id: None,
+                role: "assistant".to_string(),
+                content: "ran cargo update to refresh lockfile".to_string(),
+                author_id: "alice".to_string(),
+                machine_id: "m1".to_string(),
+                timestamp: 1_700_000_000_500,
+                meta: None,
+            })
+            .unwrap();
+        }
+
+        let responses = run_session(
+            &config,
+            &[
+                request(
+                    1,
+                    "tools/call",
+                    json!({
+                        "name": "tape_history",
+                        "arguments": { "file": "lib.rs", "no_sync": true }
+                    }),
+                ),
+                request(
+                    2,
+                    "tools/call",
+                    json!({
+                        "name": "tape_diagnose",
+                        "arguments": { "query": "locked", "no_sync": true }
+                    }),
+                ),
+                request(
+                    3,
+                    "tools/call",
+                    json!({
+                        "name": "tape_history",
+                        "arguments": { "no_sync": true }
+                    }),
+                ),
+            ],
+        );
+        let hist_text = tool_text(&responses[0]);
+        assert!(hist_text.contains("src/lib.rs"), "got: {hist_text}");
+        let diag_text = tool_text(&responses[1]);
+        assert!(
+            diag_text.contains("cargo test --locked"),
+            "got: {diag_text}"
+        );
+        assert!(
+            diag_text.contains("ran cargo update to refresh lockfile"),
+            "got: {diag_text}"
+        );
+        assert_eq!(responses[2]["result"]["isError"], json!(true));
     }
 }

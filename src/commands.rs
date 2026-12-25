@@ -20,9 +20,9 @@ use crate::adapters::{self, IngestContext};
 use crate::config::{self, Config};
 use crate::context::{self, ContextOptions};
 use crate::db::{
-    deterministic_id, new_uuid_v7, Db, EdgeRow, GetResult, ListSessionsFilter, NoteRow,
-    PruneOptions, SearchFilter, DEFAULT_PRUNE_KEEP_BYTES, KIND_MESSAGE, KIND_NOTE, KIND_SESSION,
-    KIND_TOOL_CALL,
+    deterministic_id, new_uuid_v7, Db, DiagnoseFilter, EdgeRow, FileHistoryFilter, GetResult,
+    ListSessionsFilter, NoteRow, PruneOptions, SearchFilter, DEFAULT_PRUNE_KEEP_BYTES,
+    KIND_MESSAGE, KIND_NOTE, KIND_SESSION, KIND_TOOL_CALL,
 };
 use crate::format::{self, REL_APPLIES_TO_GLOB, REL_APPLIES_TO_TOOL, REL_LINKED_COMMIT};
 use crate::sync::{self, SyncOptions};
@@ -97,6 +97,30 @@ pub enum Command {
         /// Number of messages of context on each side.
         #[arg(long, default_value_t = 0)]
         around: usize,
+    },
+
+    /// Show recent sessions that touched a file (via touched_file edges).
+    History {
+        /// File path, relative path, or suffix/substring to match.
+        file: String,
+        /// Repository slug, or its trailing segment.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Maximum number of sessions.
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+
+    /// Search past sessions that hit a similar error or failed command.
+    Diagnose {
+        /// Error text, command fragment, or diagnostic query.
+        query: String,
+        /// Repository slug, or its trailing segment.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Maximum number of sessions.
+        #[arg(long, default_value_t = 8)]
+        limit: usize,
     },
 
     /// Pin a rule (note) for this repo, optionally scoped to globs/tools.
@@ -425,6 +449,34 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
                 println!("{}", format::to_json(&result)?);
             } else {
                 println!("{}", render_get(&result));
+            }
+        }
+
+        Command::History { file, repo, limit } => {
+            let db = open_db(config, no_sync)?;
+            let entries = db.file_history(&FileHistoryFilter {
+                file: file.clone(),
+                repo: repo.clone(),
+                limit: Some(*limit),
+            })?;
+            if json {
+                println!("{}", format::to_json(&entries)?);
+            } else {
+                println!("{}", format::render_file_history(&entries));
+            }
+        }
+
+        Command::Diagnose { query, repo, limit } => {
+            let db = open_db(config, no_sync)?;
+            let entries = db.diagnose(&DiagnoseFilter {
+                query: query.clone(),
+                repo: repo.clone(),
+                limit: Some(*limit),
+            })?;
+            if json {
+                println!("{}", format::to_json(&entries)?);
+            } else {
+                println!("{}", format::render_diagnose_entries(&entries));
             }
         }
 
@@ -2440,5 +2492,92 @@ mod tests {
                 [],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn cli_history_and_diagnose_parse_and_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let db = Db::open(&config.db_path).unwrap();
+        db.insert_session(&crate::db::SessionRow {
+            id: "sess-hist-1".to_string(),
+            parent_session_id: None,
+            root_session_id: None,
+            parent_tool_call_id: None,
+            agent_name: None,
+            harness: "pi".to_string(),
+            native_id: None,
+            repo_slug: Some("github.com/acme/tape".to_string()),
+            project_path: "/repo".to_string(),
+            git_branch: Some("main".to_string()),
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            started_at: 1_700_000_000_000,
+            meta: None,
+        })
+        .unwrap();
+        db.insert_message(&crate::db::MessageRow {
+            id: "msg-hist-1".to_string(),
+            session_id: "sess-hist-1".to_string(),
+            parent_id: None,
+            role: "user".to_string(),
+            content: "inspect src/commands.rs".to_string(),
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            timestamp: 1_700_000_000_100,
+            meta: None,
+        })
+        .unwrap();
+        db.insert_edge(&EdgeRow {
+            id: "e-tf-1".to_string(),
+            src_id: "sess-hist-1".to_string(),
+            rel: "touched_file".to_string(),
+            dst_id: "src/commands.rs".to_string(),
+            scope: "personal".to_string(),
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            created_at: 1_700_000_000_200,
+        })
+        .unwrap();
+        db.insert_edge(&EdgeRow {
+            id: "e-fc-1".to_string(),
+            src_id: "sess-hist-1".to_string(),
+            rel: "failed_cmd".to_string(),
+            dst_id: "cargo test --all".to_string(),
+            scope: "personal".to_string(),
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            created_at: 1_700_000_000_300,
+        })
+        .unwrap();
+        drop(db);
+
+        let cli_hist = Cli::try_parse_from([
+            "tape",
+            "--no-sync",
+            "--json",
+            "history",
+            "src/commands.rs",
+            "--repo",
+            "tape",
+            "--limit",
+            "5",
+        ])
+        .unwrap();
+        dispatch(&cli_hist, &config).unwrap();
+
+        let cli_diag = Cli::try_parse_from([
+            "tape",
+            "--no-sync",
+            "--json",
+            "diagnose",
+            "cargo test",
+            "--repo",
+            "tape",
+            "--limit",
+            "4",
+        ])
+        .unwrap();
+        dispatch(&cli_diag, &config).unwrap();
     }
 }

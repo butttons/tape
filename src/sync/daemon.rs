@@ -27,7 +27,7 @@ use iroh_docs::{AuthorId, DocTicket, NamespaceId};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{watch, Mutex, Notify};
 
 use crate::adapters;
 use crate::config::Config;
@@ -313,14 +313,14 @@ impl DaemonState {
 
 /// Handle to a running background daemon (used by tests and `tape mcp`).
 pub struct RunningDaemon {
-    shutdown: Arc<Notify>,
+    shutdown: watch::Sender<bool>,
     handle: tokio::task::JoinHandle<Result<()>>,
 }
 
 impl RunningDaemon {
     /// Signal the daemon to shut down cleanly and wait for it to finish.
     pub async fn shutdown(self) -> Result<()> {
-        self.shutdown.notify_waiters();
+        let _ = self.shutdown.send(true);
         self.handle.await?
     }
 }
@@ -353,8 +353,7 @@ pub async fn start_daemon(config: Config, interval: Duration) -> Result<RunningD
     let listener = UnixListener::bind(&socket_path)
         .with_context(|| format!("binding tape daemon socket at {}", socket_path.display()))?;
 
-    let shutdown = Arc::new(Notify::new());
-    let shutdown_task = shutdown.clone();
+    let (shutdown, shutdown_rx) = watch::channel(false);
     let pull_trigger = Arc::new(Notify::new());
 
     // Join all configured iroh:// remotes and subscribe to live events.
@@ -376,12 +375,12 @@ pub async fn start_daemon(config: Config, interval: Duration) -> Result<RunningD
             Ok((doc, _)) => {
                 if let Ok(events) = doc.subscribe().await {
                     let trigger = pull_trigger.clone();
-                    let stop = shutdown.clone();
+                    let mut stop = shutdown_rx.clone();
                     tokio::spawn(async move {
                         tokio::pin!(events);
                         loop {
                             tokio::select! {
-                                _ = stop.notified() => break,
+                                _ = stop.changed() => break,
                                 item = events.try_next() => match item {
                                     Ok(Some(LiveEvent::ContentReady { .. }))
                                     | Ok(Some(LiveEvent::InsertRemote { .. })) => {
@@ -407,14 +406,14 @@ pub async fn start_daemon(config: Config, interval: Duration) -> Result<RunningD
 
     // Background sync loop: runs on gossip notifications or periodic interval.
     let sync_config = config.clone();
-    let sync_stop = shutdown.clone();
+    let mut sync_stop = shutdown_rx.clone();
     let sync_trigger = pull_trigger.clone();
     let sync_task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                _ = sync_stop.notified() => break,
+                _ = sync_stop.changed() => break,
                 _ = sync_trigger.notified() => {
                     run_iroh_sync_pass(&sync_config, false, true, false).await;
                 }
@@ -426,10 +425,11 @@ pub async fn start_daemon(config: Config, interval: Duration) -> Result<RunningD
     });
 
     // Main IPC accept loop.
+    let mut shutdown_task = shutdown_rx;
     let handle = tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = shutdown_task.notified() => break,
+                _ = shutdown_task.changed() => break,
                 accept = listener.accept() => {
                     let (stream, _) = match accept {
                         Ok(pair) => pair,

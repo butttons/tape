@@ -15,7 +15,10 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::context::{ContextReport, MatchedRule};
-use crate::db::{EdgeRow, NoteRow, SearchHit, SessionRow, KIND_MESSAGE, KIND_NOTE, KIND_TOOL_CALL};
+use crate::db::{
+    DiagnoseEntry, EdgeRow, FileHistoryEntry, NoteRow, SearchHit, SessionRow, KIND_MESSAGE,
+    KIND_NOTE, KIND_TOOL_CALL,
+};
 
 /// Edge relation for a glob a rule applies to.
 pub const REL_APPLIES_TO_GLOB: &str = "applies_to_glob";
@@ -23,6 +26,10 @@ pub const REL_APPLIES_TO_GLOB: &str = "applies_to_glob";
 pub const REL_APPLIES_TO_TOOL: &str = "applies_to_tool";
 /// Edge relation linking a session to a git commit.
 pub const REL_LINKED_COMMIT: &str = "linked_commit";
+/// Edge relation linking a session to a file it touched.
+pub const REL_TOUCHED_FILE: &str = "touched_file";
+/// Edge relation linking a session to a command that failed.
+pub const REL_FAILED_CMD: &str = "failed_cmd";
 
 /// Pretty JSON (two-space indent, trailing newline added by the caller).
 pub fn to_json<T: Serialize + ?Sized>(value: &T) -> Result<String> {
@@ -105,6 +112,90 @@ pub fn render_search_hits(hits: &[SearchHit]) -> String {
         ));
     }
     lines.join("\n")
+}
+
+/// Render file-history entries (used by `tape history`).
+pub fn render_file_history(entries: &[FileHistoryEntry]) -> String {
+    if entries.is_empty() {
+        return "no matching sessions".to_string();
+    }
+    let headers = vec![
+        "WHEN".to_string(),
+        "HARNESS".to_string(),
+        "REPO".to_string(),
+        "BRANCH".to_string(),
+        "ID".to_string(),
+        "FILES".to_string(),
+        "FIRST USER MSG".to_string(),
+    ];
+    let rows: Vec<Vec<String>> = entries
+        .iter()
+        .map(|entry| {
+            vec![
+                format_timestamp_short(entry.started_at),
+                entry.harness.clone(),
+                entry.repo_slug.clone().unwrap_or_else(|| "-".to_string()),
+                entry.git_branch.clone().unwrap_or_else(|| "-".to_string()),
+                short_id(&entry.session_id),
+                one_line(&entry.matched_files.join(", "), 48),
+                entry
+                    .first_user_message
+                    .as_deref()
+                    .map(|msg| one_line(msg, 60))
+                    .unwrap_or_else(|| "-".to_string()),
+            ]
+        })
+        .collect();
+    render_table(&headers, &rows)
+}
+
+/// Render compact file-session bullets for `tape context --files`.
+pub fn render_context_file_sessions(entries: &[FileHistoryEntry]) -> String {
+    entries
+        .iter()
+        .map(|entry| {
+            let files = entry.matched_files.join(", ");
+            let preview = entry
+                .first_user_message
+                .as_deref()
+                .map(|msg| format!(": {}", one_line(msg, 100)))
+                .unwrap_or_default();
+            format!(
+                "- {} ({}, {}, {}){preview}",
+                short_id(&entry.session_id),
+                format_timestamp_short(entry.started_at),
+                entry.harness,
+                one_line(&files, 60),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Render diagnose entries (used by `tape diagnose`).
+pub fn render_diagnose_entries(entries: &[DiagnoseEntry]) -> String {
+    if entries.is_empty() {
+        return "no matching errors".to_string();
+    }
+    let mut blocks = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let repo = entry.repo_slug.as_deref().unwrap_or("-");
+        let tool = entry.tool_name.as_deref().unwrap_or("error");
+        let failure = one_line(&entry.failure_snippet, 160);
+        let resolution = entry
+            .resolution_snippet
+            .as_deref()
+            .map(|msg| one_line(msg, 200))
+            .unwrap_or_else(|| "(no following assistant message)".to_string());
+        blocks.push(format!(
+            "[{}] {} ({}, {})\n  error: {tool}: {failure}\n  fix:   {resolution}",
+            format_timestamp_short(entry.timestamp),
+            short_id(&entry.session_id),
+            entry.harness,
+            repo,
+        ));
+    }
+    blocks.join("\n\n")
 }
 
 /// Render sessions as an aligned table.
@@ -711,6 +802,7 @@ mod tests {
                 tools: vec!["bash".to_string()],
             }],
             sessions: Vec::new(),
+            file_sessions: Vec::new(),
             hits: Vec::new(),
             text: String::new(),
         };

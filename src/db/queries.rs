@@ -16,8 +16,9 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    Db, EdgeRow, GetResult, IngestCursor, ListSessionsFilter, MessageRow, NoteRow, PullCursor,
-    PushCursor, SearchFilter, SearchHit, SessionBundle, SessionRow, ToolCallRow,
+    Db, DiagnoseEntry, DiagnoseFilter, EdgeRow, FileHistoryEntry, FileHistoryFilter, GetResult,
+    IngestCursor, ListSessionsFilter, MessageRow, NoteRow, PullCursor, PushCursor, SearchFilter,
+    SearchHit, SessionBundle, SessionRow, ToolCallRow,
 };
 
 /// `SearchHit::kind` for message hits.
@@ -762,6 +763,452 @@ impl Db {
         Ok(Some((session, messages, tool_calls, edges)))
     }
 
+    /// Find recent sessions that touched a file via `touched_file` edges.
+    ///
+    /// Matches exact `dst_id` or suffix `%/<file>` first, then falls back to
+    /// substring matching if no exact/suffix match is found. Results are
+    /// deduplicated by `session_id`, most recent first.
+    pub fn file_history(&self, filter: &FileHistoryFilter) -> Result<Vec<FileHistoryEntry>> {
+        let needle = normalize_edge_path(&filter.file);
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = filter.limit.unwrap_or(10);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let repo = filter.repo.as_deref();
+        let entries = self.query_file_history_rows(&needle, repo, limit, false)?;
+        if !entries.is_empty() {
+            return Ok(entries);
+        }
+        self.query_file_history_rows(&needle, repo, limit, true)
+    }
+
+    /// Find up to `limit` recent sessions that touched any of `files` via
+    /// `touched_file` edges (exact or suffix `%/<file>` match).
+    pub fn recent_sessions_for_files(
+        &self,
+        files: &[String],
+        repo: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<FileHistoryEntry>> {
+        if files.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut normalized: Vec<String> = Vec::new();
+        for f in files {
+            let n = normalize_edge_path(f);
+            if !n.is_empty() && !normalized.contains(&n) {
+                normalized.push(n);
+            }
+        }
+        if normalized.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut by_session: std::collections::HashMap<String, FileHistoryEntry> =
+            std::collections::HashMap::new();
+
+        for file in &normalized {
+            let suffix = format!("%/{}", escape_like(file));
+            let sql = format!(
+                "SELECT s.id, s.started_at, s.harness, s.repo_slug, s.git_branch, e.dst_id
+                 FROM edges e
+                 JOIN sessions s ON s.id = e.src_id
+                 WHERE e.rel = 'touched_file'
+                   AND (e.dst_id = ?1 OR e.dst_id LIKE ?2 ESCAPE '\\')
+                   AND {repo_filter}
+                 ORDER BY s.started_at DESC, s.id DESC, e.dst_id ASC",
+                repo_filter = repo_match!(3, "s.repo_slug"),
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![file, suffix, repo], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })?;
+            for row in rows {
+                let (session_id, started_at, harness, repo_slug, git_branch, dst_id) = row?;
+                let entry =
+                    by_session
+                        .entry(session_id.clone())
+                        .or_insert_with(|| FileHistoryEntry {
+                            session_id,
+                            started_at,
+                            harness,
+                            repo_slug,
+                            git_branch,
+                            matched_files: Vec::new(),
+                            first_user_message: None,
+                        });
+                if !entry.matched_files.contains(&dst_id) {
+                    entry.matched_files.push(dst_id);
+                }
+            }
+        }
+
+        let mut entries: Vec<FileHistoryEntry> = by_session.into_values().collect();
+        entries.sort_by(|a, b| {
+            b.started_at
+                .cmp(&a.started_at)
+                .then_with(|| b.session_id.cmp(&a.session_id))
+        });
+        entries.truncate(limit);
+        for entry in &mut entries {
+            entry.matched_files.sort();
+            entry.first_user_message = self.first_user_message(&entry.session_id)?;
+        }
+        Ok(entries)
+    }
+
+    fn query_file_history_rows(
+        &self,
+        needle: &str,
+        repo: Option<&str>,
+        limit: usize,
+        substring: bool,
+    ) -> Result<Vec<FileHistoryEntry>> {
+        let escaped = escape_like(needle);
+        let pattern = if substring {
+            format!("%{escaped}%")
+        } else {
+            format!("%/{escaped}")
+        };
+        let match_clause = if substring {
+            "e.dst_id LIKE ?2 ESCAPE '\\'"
+        } else {
+            "(e.dst_id = ?1 OR e.dst_id LIKE ?2 ESCAPE '\\')"
+        };
+        let sql = format!(
+            "SELECT s.id, s.started_at, s.harness, s.repo_slug, s.git_branch, e.dst_id
+             FROM edges e
+             JOIN sessions s ON s.id = e.src_id
+             WHERE e.rel = 'touched_file'
+               AND {match_clause}
+               AND {repo_filter}
+             ORDER BY s.started_at DESC, s.id DESC, e.dst_id ASC",
+            repo_filter = repo_match!(3, "s.repo_slug"),
+        );
+
+        let mut entries: Vec<FileHistoryEntry> = Vec::new();
+        let mut index_by_session: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+
+        {
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![needle, pattern, repo], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })?;
+            for row in rows {
+                let (session_id, started_at, harness, repo_slug, git_branch, dst_id) = row?;
+                if let Some(&idx) = index_by_session.get(&session_id) {
+                    let entry = &mut entries[idx];
+                    if !entry.matched_files.contains(&dst_id) {
+                        entry.matched_files.push(dst_id);
+                    }
+                    continue;
+                }
+                if entries.len() >= limit {
+                    continue;
+                }
+                let idx = entries.len();
+                index_by_session.insert(session_id.clone(), idx);
+                entries.push(FileHistoryEntry {
+                    session_id,
+                    started_at,
+                    harness,
+                    repo_slug,
+                    git_branch,
+                    matched_files: vec![dst_id],
+                    first_user_message: None,
+                });
+            }
+        }
+
+        for entry in &mut entries {
+            entry.first_user_message = self.first_user_message(&entry.session_id)?;
+        }
+        Ok(entries)
+    }
+
+    fn first_user_message(&self, session_id: &str) -> Result<Option<String>> {
+        let msg: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT content FROM messages
+                 WHERE session_id = ?1 AND role = 'user'
+                 ORDER BY timestamp ASC, rowid ASC
+                 LIMIT 1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(msg)
+    }
+
+    /// Search for past sessions that hit a similar error or failed command.
+    ///
+    /// Combines `edges` where `rel = 'failed_cmd'` matching `query` with
+    /// `tool_calls` where `is_error = 1` (via `tool_outputs_fts` with automatic
+    /// syntax-error fallback, plus `LIKE` on `output` and `args`). Deduplicates
+    /// by `session_id`, most recent first, and attaches the next assistant
+    /// message in that session as `resolution_snippet`.
+    pub fn diagnose(&self, filter: &DiagnoseFilter) -> Result<Vec<DiagnoseEntry>> {
+        let trimmed = filter.query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = filter.limit.unwrap_or(8);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let repo = filter.repo.as_deref();
+        let like_pattern = format!("%{}%", escape_like(trimmed));
+
+        struct Candidate {
+            session_id: String,
+            timestamp: i64,
+            harness: String,
+            repo_slug: Option<String>,
+            tool_name: Option<String>,
+            failure_snippet: String,
+            message_id: Option<String>,
+            priority: u8,
+        }
+
+        let mut candidates: Vec<Candidate> = Vec::new();
+
+        // 1. failed_cmd edges
+        let edge_sql = format!(
+            "SELECT s.id, e.created_at, s.harness, s.repo_slug, e.dst_id
+             FROM edges e
+             JOIN sessions s ON s.id = e.src_id
+             WHERE e.rel = 'failed_cmd'
+               AND e.dst_id LIKE ?1 ESCAPE '\\'
+               AND {repo_filter}
+             ORDER BY e.created_at DESC, s.id DESC",
+            repo_filter = repo_match!(2, "s.repo_slug"),
+        );
+        {
+            let mut stmt = self.conn.prepare(&edge_sql)?;
+            let rows = stmt.query_map(params![like_pattern, repo], |row| {
+                Ok(Candidate {
+                    session_id: row.get(0)?,
+                    timestamp: row.get(1)?,
+                    harness: row.get(2)?,
+                    repo_slug: row.get(3)?,
+                    tool_name: Some("failed_cmd".to_string()),
+                    failure_snippet: row.get(4)?,
+                    message_id: None,
+                    priority: 1,
+                })
+            })?;
+            for row in rows {
+                candidates.push(row?);
+            }
+        }
+
+        // 2. tool_calls with is_error = 1 via tool_outputs_fts (with auto-fallback)
+        if let Some(fts_query) = sanitize_fts_query(trimmed) {
+            let fts_hits = match self.diagnose_tool_calls_fts(&fts_query, repo, limit * 4) {
+                Ok(hits) => hits,
+                Err(err) if is_fts_syntax_error(&err) => match sanitize_fts_query_plain(trimmed) {
+                    Some(fallback) if fallback != fts_query => {
+                        self.diagnose_tool_calls_fts(&fallback, repo, limit * 4)?
+                    }
+                    _ => Vec::new(),
+                },
+                Err(err) => return Err(err),
+            };
+            for (
+                session_id,
+                timestamp,
+                harness,
+                repo_slug,
+                tool_name,
+                failure_snippet,
+                message_id,
+            ) in fts_hits
+            {
+                candidates.push(Candidate {
+                    session_id,
+                    timestamp,
+                    harness,
+                    repo_slug,
+                    tool_name: Some(tool_name),
+                    failure_snippet,
+                    message_id: Some(message_id),
+                    priority: 2,
+                });
+            }
+        }
+
+        // 3. tool_calls with is_error = 1 via LIKE on output or args
+        let tc_like_sql = format!(
+            "SELECT tc.session_id, tc.timestamp, s.harness, s.repo_slug, tc.name,
+                    COALESCE(NULLIF(tc.output, ''), json(tc.args), tc.name),
+                    tc.message_id
+             FROM tool_calls tc
+             JOIN sessions s ON s.id = tc.session_id
+             WHERE tc.is_error = 1
+               AND (tc.output LIKE ?1 ESCAPE '\\' OR json(tc.args) LIKE ?1 ESCAPE '\\')
+               AND {repo_filter}
+             ORDER BY tc.timestamp DESC, tc.session_id DESC
+             LIMIT ?3",
+            repo_filter = repo_match!(2, "s.repo_slug"),
+        );
+        {
+            let mut stmt = self.conn.prepare(&tc_like_sql)?;
+            let rows = stmt.query_map(params![like_pattern, repo, (limit * 4) as i64], |row| {
+                Ok(Candidate {
+                    session_id: row.get(0)?,
+                    timestamp: row.get(1)?,
+                    harness: row.get(2)?,
+                    repo_slug: row.get(3)?,
+                    tool_name: Some(row.get(4)?),
+                    failure_snippet: row.get(5)?,
+                    message_id: Some(row.get(6)?),
+                    priority: 2,
+                })
+            })?;
+            for row in rows {
+                candidates.push(row?);
+            }
+        }
+
+        candidates.sort_by(|a, b| {
+            b.timestamp
+                .cmp(&a.timestamp)
+                .then_with(|| b.priority.cmp(&a.priority))
+                .then_with(|| b.session_id.cmp(&a.session_id))
+        });
+
+        let mut seen = std::collections::HashSet::new();
+        let mut entries: Vec<DiagnoseEntry> = Vec::new();
+        for c in candidates {
+            if !seen.insert(c.session_id.clone()) {
+                continue;
+            }
+            let resolution_snippet =
+                self.next_assistant_message(&c.session_id, c.timestamp, c.message_id.as_deref())?;
+            entries.push(DiagnoseEntry {
+                session_id: c.session_id,
+                timestamp: c.timestamp,
+                harness: c.harness,
+                repo_slug: c.repo_slug,
+                tool_name: c.tool_name,
+                failure_snippet: c.failure_snippet,
+                resolution_snippet,
+            });
+            if entries.len() >= limit {
+                break;
+            }
+        }
+
+        Ok(entries)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn diagnose_tool_calls_fts(
+        &self,
+        fts_query: &str,
+        repo: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, i64, String, Option<String>, String, String, String)>> {
+        let sql = format!(
+            "SELECT tc.session_id, tc.timestamp, s.harness, s.repo_slug, tc.name,
+                    COALESCE(
+                        NULLIF(snippet(tool_outputs_fts, 1, '[', ']', '...', 20), ''),
+                        NULLIF(tc.output, ''),
+                        json(tc.args),
+                        tc.name
+                    ),
+                    tc.message_id
+             FROM tool_outputs_fts
+             JOIN tool_calls tc ON tc.rowid = tool_outputs_fts.rowid
+             JOIN sessions s ON s.id = tc.session_id
+             WHERE tool_outputs_fts MATCH ?1
+               AND tc.is_error = 1
+               AND {repo_filter}
+             ORDER BY tc.timestamp DESC, tc.session_id DESC
+             LIMIT ?3",
+            repo_filter = repo_match!(2, "s.repo_slug"),
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![fts_query, repo, limit as i64], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn next_assistant_message(
+        &self,
+        session_id: &str,
+        failure_timestamp: i64,
+        message_id: Option<&str>,
+    ) -> Result<Option<String>> {
+        if let Some(msg_id) = message_id {
+            let anchor: Option<(i64, i64)> = self
+                .conn
+                .query_row(
+                    "SELECT timestamp, rowid FROM messages WHERE id = ?1",
+                    [msg_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((ts, rowid)) = anchor {
+                let next: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT content FROM messages
+                         WHERE session_id = ?1 AND role = 'assistant'
+                           AND (timestamp > ?2 OR (timestamp = ?2 AND rowid > ?3))
+                         ORDER BY timestamp ASC, rowid ASC
+                         LIMIT 1",
+                        params![session_id, ts, rowid],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if next.is_some() {
+                    return Ok(next);
+                }
+            }
+        }
+        let next: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT content FROM messages
+                 WHERE session_id = ?1 AND role = 'assistant' AND timestamp >= ?2
+                 ORDER BY timestamp ASC, rowid ASC
+                 LIMIT 1",
+                params![session_id, failure_timestamp],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(next)
+    }
+
     /// Execute a single read-only SQL statement against an existing database.
     ///
     /// Opens the file with `SQLITE_OPEN_READ_ONLY`, refuses statements SQLite
@@ -1466,6 +1913,14 @@ pub fn sanitize_fts_query_plain(raw: &str) -> Option<String> {
         })
         .collect();
     Some(parts.join(" "))
+}
+
+fn normalize_edge_path(raw: &str) -> String {
+    let mut path = raw.trim().replace('\\', "/");
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest.to_string();
+    }
+    path.trim_start_matches('/').to_string()
 }
 
 fn is_fts_syntax_error(err: &anyhow::Error) -> bool {
@@ -2719,5 +3174,323 @@ mod tests {
                 [],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn file_history_matches_exact_suffix_and_substring_fallback() {
+        let db = Db::open_in_memory().unwrap();
+        let make_session = |id: &str, started_at: i64, repo: &str, branch: &str| {
+            db.insert_session(&SessionRow {
+                id: id.to_string(),
+                parent_session_id: None,
+                root_session_id: None,
+                parent_tool_call_id: None,
+                agent_name: None,
+                harness: "pi".to_string(),
+                native_id: None,
+                repo_slug: Some(repo.to_string()),
+                project_path: "/repo".to_string(),
+                git_branch: Some(branch.to_string()),
+                author_id: "alice".to_string(),
+                machine_id: "m1".to_string(),
+                started_at,
+                meta: None,
+            })
+            .unwrap();
+        };
+        let make_edge = |src: &str, dst: &str, ts: i64| {
+            db.insert_edge(&EdgeRow {
+                id: format!("{src}:touched_file:{dst}"),
+                src_id: src.to_string(),
+                rel: "touched_file".to_string(),
+                dst_id: dst.to_string(),
+                scope: "personal".to_string(),
+                author_id: "alice".to_string(),
+                machine_id: "m1".to_string(),
+                created_at: ts,
+            })
+            .unwrap();
+        };
+        let make_user_msg = |id: &str, sid: &str, content: &str, ts: i64| {
+            db.insert_message(&MessageRow {
+                id: id.to_string(),
+                session_id: sid.to_string(),
+                parent_id: None,
+                role: "user".to_string(),
+                content: content.to_string(),
+                author_id: "alice".to_string(),
+                machine_id: "m1".to_string(),
+                timestamp: ts,
+                meta: None,
+            })
+            .unwrap();
+        };
+
+        make_session("s1", 1000, "github.com/acme/tape", "feat/a");
+        make_edge("s1", "src/commands.rs", 1000);
+        make_edge("s1", "crates/app/src/commands.rs", 1001);
+        make_user_msg("u1-first", "s1", "first task in s1", 1000);
+        make_user_msg("u1-second", "s1", "second task in s1", 2000);
+
+        make_session("s2", 2000, "github.com/acme/tape", "feat/b");
+        make_edge("s2", "apps/cli/src/commands.rs", 2000);
+        make_user_msg("u2", "s2", "refactor commands", 2000);
+
+        make_session("s3", 3000, "github.com/acme/other", "main");
+        make_edge("s3", "src/commands.rs", 3000);
+        make_user_msg("u3", "s3", "other repo change", 3000);
+
+        make_session("s4", 4000, "github.com/acme/tape", "main");
+        make_edge("s4", "src/commands_helper.rs", 4000);
+        make_user_msg("u4", "s4", "helper change", 4000);
+
+        // Exact + suffix match, most recent first, deduped by session_id.
+        let hits = db
+            .file_history(&FileHistoryFilter {
+                file: "./src/commands.rs".to_string(),
+                repo: Some("tape".to_string()),
+                limit: Some(10),
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].session_id, "s2");
+        assert_eq!(
+            hits[0].first_user_message.as_deref(),
+            Some("refactor commands")
+        );
+        assert_eq!(hits[1].session_id, "s1");
+        assert_eq!(hits[1].matched_files.len(), 2);
+        assert_eq!(
+            hits[1].first_user_message.as_deref(),
+            Some("first task in s1")
+        );
+
+        // Substring fallback when exact/suffix finds nothing.
+        let fallback = db
+            .file_history(&FileHistoryFilter {
+                file: "commands_help".to_string(),
+                repo: Some("tape".to_string()),
+                limit: Some(10),
+            })
+            .unwrap();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].session_id, "s4");
+
+        // Limit respected.
+        let limited = db
+            .file_history(&FileHistoryFilter {
+                file: "src/commands.rs".to_string(),
+                repo: None,
+                limit: Some(2),
+            })
+            .unwrap();
+        assert_eq!(limited.len(), 2);
+        assert_eq!(limited[0].session_id, "s3");
+        assert_eq!(limited[1].session_id, "s2");
+    }
+
+    #[test]
+    fn recent_sessions_for_files_dedupes_and_limits() {
+        let db = Db::open_in_memory().unwrap();
+        for (i, ts) in [(1, 1000), (2, 2000), (3, 3000), (4, 4000)] {
+            let sid = format!("s{i}");
+            db.insert_session(&SessionRow {
+                id: sid.clone(),
+                parent_session_id: None,
+                root_session_id: None,
+                parent_tool_call_id: None,
+                agent_name: None,
+                harness: "pi".to_string(),
+                native_id: None,
+                repo_slug: Some("github.com/acme/tape".to_string()),
+                project_path: "/repo".to_string(),
+                git_branch: None,
+                author_id: "alice".to_string(),
+                machine_id: "m1".to_string(),
+                started_at: ts,
+                meta: None,
+            })
+            .unwrap();
+            db.insert_edge(&EdgeRow {
+                id: format!("e-{i}-a"),
+                src_id: sid.clone(),
+                rel: "touched_file".to_string(),
+                dst_id: "src/a.rs".to_string(),
+                scope: "personal".to_string(),
+                author_id: "alice".to_string(),
+                machine_id: "m1".to_string(),
+                created_at: ts,
+            })
+            .unwrap();
+            db.insert_edge(&EdgeRow {
+                id: format!("e-{i}-b"),
+                src_id: sid,
+                rel: "touched_file".to_string(),
+                dst_id: "src/b.rs".to_string(),
+                scope: "personal".to_string(),
+                author_id: "alice".to_string(),
+                machine_id: "m1".to_string(),
+                created_at: ts,
+            })
+            .unwrap();
+        }
+        let entries = db
+            .recent_sessions_for_files(
+                &["src/a.rs".to_string(), "src/b.rs".to_string()],
+                Some("github.com/acme/tape"),
+                3,
+            )
+            .unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].session_id, "s4");
+        assert_eq!(entries[0].matched_files, vec!["src/a.rs", "src/b.rs"]);
+        assert_eq!(entries[1].session_id, "s3");
+        assert_eq!(entries[2].session_id, "s2");
+    }
+
+    #[test]
+    fn diagnose_combines_failed_cmd_edges_and_tool_errors() {
+        let db = Db::open_in_memory().unwrap();
+        let add_session = |id: &str, ts: i64, repo: &str| {
+            db.insert_session(&SessionRow {
+                id: id.to_string(),
+                parent_session_id: None,
+                root_session_id: None,
+                parent_tool_call_id: None,
+                agent_name: None,
+                harness: "claude-code".to_string(),
+                native_id: None,
+                repo_slug: Some(repo.to_string()),
+                project_path: "/repo".to_string(),
+                git_branch: None,
+                author_id: "alice".to_string(),
+                machine_id: "m1".to_string(),
+                started_at: ts,
+                meta: None,
+            })
+            .unwrap();
+        };
+        let add_msg = |id: &str, sid: &str, role: &str, content: &str, ts: i64| {
+            db.insert_message(&MessageRow {
+                id: id.to_string(),
+                session_id: sid.to_string(),
+                parent_id: None,
+                role: role.to_string(),
+                content: content.to_string(),
+                author_id: "alice".to_string(),
+                machine_id: "m1".to_string(),
+                timestamp: ts,
+                meta: None,
+            })
+            .unwrap();
+        };
+
+        // Session 1: failed_cmd edge + next assistant resolution.
+        add_session("s1", 1000, "github.com/acme/tape");
+        db.insert_edge(&EdgeRow {
+            id: "fc-1".to_string(),
+            src_id: "s1".to_string(),
+            rel: "failed_cmd".to_string(),
+            dst_id: "cargo clippy --all-targets".to_string(),
+            scope: "personal".to_string(),
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            created_at: 1100,
+        })
+        .unwrap();
+        add_msg("m1-early", "s1", "assistant", "before error", 1050);
+        add_msg(
+            "m1-fix",
+            "s1",
+            "assistant",
+            "fixed unused import and reran clippy",
+            1200,
+        );
+
+        // Session 2: errored tool_call matching via FTS + next assistant resolution.
+        add_session("s2", 2000, "github.com/acme/tape");
+        add_msg("m2-call", "s2", "assistant", "running tests", 2100);
+        db.insert_tool_call(&ToolCallRow {
+            id: "tc-2".to_string(),
+            session_id: "s2".to_string(),
+            message_id: "m2-call".to_string(),
+            name: "bash".to_string(),
+            args: serde_json::json!({ "command": "cargo test" }),
+            output: Some("error: E0433 failed to resolve clippy lint".to_string()),
+            is_error: true,
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            timestamp: 2150,
+        })
+        .unwrap();
+        add_msg(
+            "m2-fix",
+            "s2",
+            "assistant",
+            "added the missing crate import",
+            2200,
+        );
+
+        // Session 3: non-error tool call must NOT appear in diagnose.
+        add_session("s3", 3000, "github.com/acme/tape");
+        add_msg("m3-call", "s3", "assistant", "ok", 3100);
+        db.insert_tool_call(&ToolCallRow {
+            id: "tc-3".to_string(),
+            session_id: "s3".to_string(),
+            message_id: "m3-call".to_string(),
+            name: "bash".to_string(),
+            args: serde_json::json!({ "command": "cargo clippy" }),
+            output: Some("clippy passed cleanly".to_string()),
+            is_error: false,
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            timestamp: 3150,
+        })
+        .unwrap();
+
+        let hits = db
+            .diagnose(&DiagnoseFilter {
+                query: "clippy".to_string(),
+                repo: Some("tape".to_string()),
+                limit: Some(8),
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].session_id, "s2");
+        assert_eq!(
+            hits[0].resolution_snippet.as_deref(),
+            Some("added the missing crate import")
+        );
+        assert_eq!(hits[1].session_id, "s1");
+        assert_eq!(
+            hits[1].resolution_snippet.as_deref(),
+            Some("fixed unused import and reran clippy")
+        );
+
+        // Args-only LIKE match (args are not in tool_outputs_fts).
+        add_session("s4", 4000, "github.com/acme/tape");
+        add_msg("m4-call", "s4", "assistant", "trying custom arg", 4100);
+        db.insert_tool_call(&ToolCallRow {
+            id: "tc-4".to_string(),
+            session_id: "s4".to_string(),
+            message_id: "m4-call".to_string(),
+            name: "bash".to_string(),
+            args: serde_json::json!({ "command": "wrangler d1 migrate --special-flag" }),
+            output: Some("exit status 1".to_string()),
+            is_error: true,
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            timestamp: 4150,
+        })
+        .unwrap();
+        let arg_hits = db
+            .diagnose(&DiagnoseFilter {
+                query: "special-flag".to_string(),
+                repo: None,
+                limit: Some(8),
+            })
+            .unwrap();
+        assert_eq!(arg_hits.len(), 1);
+        assert_eq!(arg_hits[0].session_id, "s4");
     }
 }
