@@ -69,6 +69,12 @@ pub fn one_line(text: &str, max_chars: usize) -> String {
     truncate(&collapsed, max_chars)
 }
 
+/// Default line bound for piped non-JSON output on `search`, `get`, and `list`.
+pub const DEFAULT_PIPED_MAX_LINES: usize = 80;
+
+/// Default character bound for piped non-JSON output on `search`, `get`, and `list`.
+pub const DEFAULT_PIPED_MAX_CHARS: usize = 8_000;
+
 /// Truncate to `max_chars`, appending `...` when cut.
 pub fn truncate(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
@@ -76,6 +82,45 @@ pub fn truncate(text: &str, max_chars: usize) -> String {
     }
     let mut out: String = text.chars().take(max_chars.saturating_sub(3)).collect();
     out.push_str("...");
+    out
+}
+
+/// Bound stdout text to at most `max_lines` and `max_chars` (char-safe),
+/// appending a clear footer when truncated.
+pub fn bound_output(text: &str, max_lines: usize, max_chars: usize) -> String {
+    let total_lines = text.lines().count();
+    let total_chars = text.chars().count();
+    if total_lines <= max_lines && total_chars <= max_chars {
+        return text.to_string();
+    }
+
+    let mut kept_lines: Vec<String> = Vec::new();
+    let mut used_chars = 0usize;
+    for line in text.lines() {
+        if kept_lines.len() >= max_lines {
+            break;
+        }
+        let line_chars = line.chars().count();
+        let sep = usize::from(!kept_lines.is_empty());
+        if used_chars + sep + line_chars > max_chars {
+            if kept_lines.is_empty() {
+                let slice: String = line.chars().take(max_chars).collect();
+                used_chars = slice.chars().count();
+                kept_lines.push(slice);
+            }
+            break;
+        }
+        used_chars += sep + line_chars;
+        kept_lines.push(line.to_string());
+    }
+
+    let kept_line_count = kept_lines.len();
+    let omitted_lines = total_lines.saturating_sub(kept_line_count);
+    let omitted_chars = total_chars.saturating_sub(used_chars);
+    let mut out = kept_lines.join("\n");
+    out.push_str(&format!(
+        "\n... ({omitted_chars} chars, {omitted_lines} lines omitted; pass --full for all)"
+    ));
     out
 }
 
@@ -236,6 +281,34 @@ pub fn render_sessions(sessions: &[SessionRow]) -> String {
         })
         .collect();
     render_table(&headers, &rows)
+}
+
+/// Render sessions as compact TSV without decorative column padding (for piped stdout).
+pub fn render_sessions_compact(sessions: &[SessionRow]) -> String {
+    if sessions.is_empty() {
+        return "no sessions".to_string();
+    }
+    let mut lines = Vec::with_capacity(sessions.len() + 1);
+    lines.push("WHEN\tHARNESS\tAUTHOR\tREPO\tBRANCH\tID\tPREVIEW".to_string());
+    for session in sessions {
+        let preview = session
+            .first_user_preview
+            .as_deref()
+            .map(|p| one_line(p, 80))
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "-".to_string());
+        lines.push(format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            format_timestamp_short(session.started_at),
+            session.harness,
+            session.author_id,
+            session.repo_slug.as_deref().unwrap_or("-"),
+            session.git_branch.as_deref().unwrap_or("-"),
+            short_id(&session.id),
+            preview,
+        ));
+    }
+    lines.join("\n")
 }
 
 /// Render arbitrary rows (used by `tape list`, `tape sql`, ...).
@@ -964,5 +1037,41 @@ mod tests {
             !json_s2.contains("\"first_user_preview\""),
             "None preview should be omitted in JSON: {json_s2}"
         );
+    }
+
+    #[test]
+    fn bound_output_leaves_small_text_and_bounds_large_text() {
+        let small = "line1\nline2\nline3";
+        assert_eq!(bound_output(small, 10, 100), small);
+
+        let many_lines = (1..=10)
+            .map(|i| format!("row-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let bounded_lines = bound_output(&many_lines, 3, 1000);
+        assert!(bounded_lines.starts_with("row-1\nrow-2\nrow-3\n... ("));
+        assert!(bounded_lines.contains("7 lines omitted; pass --full for all)"));
+
+        let single_long = "é".repeat(50);
+        let bounded_chars = bound_output(&single_long, 10, 20);
+        assert!(bounded_chars.starts_with(&"é".repeat(20)));
+        assert!(bounded_chars.contains("30 chars, 0 lines omitted; pass --full for all)"));
+    }
+
+    #[test]
+    fn render_sessions_compact_emits_unpadded_tsv() {
+        let mut s1 = session("sess-1111", None, None, 1_700_000_000_000);
+        s1.first_user_preview = Some("fix\nsearch".to_string());
+        let out = render_sessions_compact(&[s1]);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "WHEN\tHARNESS\tAUTHOR\tREPO\tBRANCH\tID\tPREVIEW");
+        let cols: Vec<&str> = lines[1].split('\t').collect();
+        assert_eq!(cols.len(), 7);
+        assert_eq!(cols[1], "pi");
+        assert_eq!(cols[5], "sess-111");
+        assert_eq!(cols[6], "fix search");
+        assert!(!out.contains("  "));
+        assert_eq!(render_sessions_compact(&[]), "no sessions");
     }
 }

@@ -1274,3 +1274,106 @@ fn pre_tool_use_cli_filters_scoped_rules_and_dedupes_per_session() {
     let _ = fs::remove_file(seen_dir.join(&sess_plain));
     let _ = fs::remove_file(seen_dir.join(&sess_agy));
 }
+
+#[test]
+fn cli_agent_ergonomics_guide_bounds_and_hints() {
+    let m = Machine::solo("ergonomics");
+    m.ok(&["init"]);
+
+    // 1. Offline `tape guide [topic]`
+    let overview = m.ok(&["guide"]);
+    let line_count = overview.lines().count();
+    assert!(
+        (30..=50).contains(&line_count),
+        "overview guide should be 30-50 lines, got {line_count}:\n{overview}"
+    );
+    assert!(overview.contains("tape context"));
+    assert!(overview.contains("tape search"));
+    assert!(overview.contains("tape diagnose"));
+
+    let search_guide = m.ok_json(&["guide", "search", "--json"]);
+    assert_eq!(search_guide["topic"], "search");
+    assert!(search_guide["content"]
+        .as_str()
+        .unwrap()
+        .contains("--tools"));
+
+    let bad_guide = m.run(&["guide", "nope"]);
+    assert!(!bad_guide.status.success());
+    let stderr = String::from_utf8_lossy(&bad_guide.stderr);
+    assert!(stderr.contains("Run: tape guide"), "stderr: {stderr}");
+
+    // 2. Self-teaching empty & error hints
+    let empty_list = m.ok(&["--no-sync", "list"]);
+    assert!(
+        empty_list.contains("no sessions") && empty_list.contains("tape list --all --limit 10"),
+        "unexpected empty list output: {empty_list}"
+    );
+
+    let empty_search = m.ok(&["--no-sync", "search", "nonexistent"]);
+    assert!(
+        empty_search.contains("no results") && empty_search.contains("--tools"),
+        "unexpected empty search output: {empty_search}"
+    );
+
+    let missing_get = m.run(&["--no-sync", "get", "deadbeef"]);
+    assert!(!missing_get.status.success());
+    let get_err = String::from_utf8_lossy(&missing_get.stderr);
+    assert!(get_err.contains("tape list --limit 10"), "stderr: {get_err}");
+
+    // 3. Bounded piped output + --full override + compact piped list
+    let db = tape_cli::db::Db::open(&m.db).unwrap();
+    db.insert_session(&tape_cli::db::SessionRow {
+        id: "sess-big-0001".to_string(),
+        parent_session_id: None,
+        root_session_id: None,
+        parent_tool_call_id: None,
+        agent_name: None,
+        harness: "pi".to_string(),
+        native_id: None,
+        repo_slug: Some(REPO.to_string()),
+        project_path: "/tmp/tape".to_string(),
+        git_branch: Some("main".to_string()),
+        author_id: "ergonomics".to_string(),
+        machine_id: "ergonomics-machine".to_string(),
+        started_at: 1_700_000_000_000,
+        meta: None,
+        first_user_preview: None,
+    })
+    .unwrap();
+    let big_body = (1..=120)
+        .map(|i| format!("line-{i:03} {}", "x".repeat(40)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    db.insert_message(&tape_cli::db::MessageRow {
+        id: "msg-big-0001".to_string(),
+        session_id: "sess-big-0001".to_string(),
+        parent_id: None,
+        role: "assistant".to_string(),
+        content: big_body,
+        author_id: "ergonomics".to_string(),
+        machine_id: "ergonomics-machine".to_string(),
+        timestamp: 1_700_000_000_100,
+        meta: None,
+    })
+    .unwrap();
+    drop(db);
+
+    let piped_list = m.ok(&["--no-sync", "list"]);
+    assert!(piped_list.contains('\t'), "expected compact TSV: {piped_list}");
+    assert!(!piped_list.contains("\x1b["), "unexpected ANSI: {piped_list}");
+
+    let bounded = m.ok(&["--no-sync", "get", "msg-big-0001"]);
+    assert!(
+        bounded.contains("omitted; pass --full for all)"),
+        "expected bounded footer: {bounded}"
+    );
+    assert!(!bounded.contains("line-120"), "expected line-120 to be omitted");
+
+    let full = m.ok(&["--no-sync", "get", "msg-big-0001", "--full"]);
+    assert!(full.contains("line-120"), "expected --full to show line-120");
+    assert!(
+        !full.contains("pass --full for all"),
+        "unexpected truncation footer with --full"
+    );
+}

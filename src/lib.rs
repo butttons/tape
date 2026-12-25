@@ -14,5 +14,6 @@ pub mod config;
 pub mod context;
 pub mod db;
 pub mod format;
+pub mod guide;
 pub mod mcp;
 pub mod sync;

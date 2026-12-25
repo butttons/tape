@@ -10,6 +10,7 @@
 //! deleted in place, which keeps multi-machine sync conflict-free.
 
 use std::collections::{HashMap, HashSet};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
@@ -25,6 +26,7 @@ use crate::db::{
     KIND_MESSAGE, KIND_NOTE, KIND_SESSION, KIND_TOOL_CALL,
 };
 use crate::format::{self, REL_APPLIES_TO_GLOB, REL_APPLIES_TO_TOOL, REL_LINKED_COMMIT};
+use crate::guide;
 use crate::sync::{self, SyncOptions};
 
 #[derive(Debug, Parser)]
@@ -45,6 +47,10 @@ pub struct Cli {
     /// Skip the automatic local sync that read commands run first.
     #[arg(long, global = true)]
     pub no_sync: bool,
+
+    /// Disable output truncation when piped on `search`, `get`, and `list`.
+    #[arg(long, global = true)]
+    pub full: bool,
 
     #[command(subcommand)]
     pub command: Command,
@@ -331,6 +337,12 @@ pub enum Command {
 
     /// Start the stdio MCP server for coding agents.
     Mcp,
+
+    /// Print an offline cheat sheet (topics: overview, search, notes, context, sync, mcp, list).
+    Guide {
+        /// Optional topic (`overview`, `search`, `notes`, `context`, `sync`, `mcp`, `list`).
+        topic: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -372,6 +384,8 @@ pub fn run() -> Result<()> {
 pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
     let json = cli.json;
     let no_sync = cli.no_sync;
+    let full = cli.full;
+    let piped = !std::io::stdout().is_terminal();
 
     match &cli.command {
         Command::Init => {
@@ -417,10 +431,17 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
             })?;
             if json {
                 println!("{}", format::to_json(&sessions)?);
-            } else if tree.is_some() {
-                println!("{}", format::render_session_tree(&sessions));
+            } else if sessions.is_empty() {
+                println!("no sessions — try: tape list --all --limit 10 (or: tape sync --local; tape guide list)");
             } else {
-                println!("{}", format::render_sessions(&sessions));
+                let rendered = if tree.is_some() {
+                    format::render_session_tree(&sessions)
+                } else if piped {
+                    format::render_sessions_compact(&sessions)
+                } else {
+                    format::render_sessions(&sessions)
+                };
+                println!("{}", maybe_bound(&rendered, piped, full));
             }
         }
 
@@ -445,20 +466,32 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
             })?;
             if json {
                 println!("{}", format::to_json(&hits)?);
+            } else if hits.is_empty() {
+                if *tools {
+                    println!("no results — try: tape list --limit 10 (or: tape guide search)");
+                } else {
+                    println!(
+                        "no results — try: tape search \"{query}\" --tools (or: tape list --limit 10; tape guide search)"
+                    );
+                }
             } else {
-                println!("{}", format::render_search_hits(&hits));
+                let rendered = format::render_search_hits(&hits);
+                println!("{}", maybe_bound(&rendered, piped, full));
             }
         }
 
         Command::Get { id, around } => {
             let db = open_db(config, no_sync)?;
             let Some(result) = db.get_by_id(id, *around)? else {
-                bail!("no item matching id or prefix {id}");
+                bail!(
+                    "no item matching id or prefix {id}\nTry: tape list --limit 10  |  tape search \"{id}\"  |  tape guide search"
+                );
             };
             if json {
                 println!("{}", format::to_json(&result)?);
             } else {
-                println!("{}", render_get(&result));
+                let rendered = render_get_with_options(&result, full);
+                println!("{}", maybe_bound(&rendered, piped, full));
             }
         }
 
@@ -471,6 +504,8 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
             })?;
             if json {
                 println!("{}", format::to_json(&entries)?);
+            } else if entries.is_empty() {
+                println!("no matching sessions — try: tape list --limit 10 (or: tape guide search)");
             } else {
                 println!("{}", format::render_file_history(&entries));
             }
@@ -485,6 +520,10 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
             })?;
             if json {
                 println!("{}", format::to_json(&entries)?);
+            } else if entries.is_empty() {
+                println!(
+                    "no matching errors — try: tape search \"{query}\" --tools (or: tape guide search)"
+                );
             } else {
                 println!("{}", format::render_diagnose_entries(&entries));
             }
@@ -1008,9 +1047,37 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
         Command::Mcp => {
             crate::mcp::serve(config, no_sync)?;
         }
+
+        Command::Guide { topic } => {
+            let (resolved, content) = guide::render(topic.as_deref())?;
+            if json {
+                println!(
+                    "{}",
+                    format::to_json(&json!({
+                        "topic": resolved,
+                        "topics": guide::TOPICS,
+                        "content": content,
+                    }))?
+                );
+            } else {
+                println!("{content}");
+            }
+        }
     }
 
     Ok(())
+}
+
+fn maybe_bound(rendered: &str, piped: bool, full: bool) -> String {
+    if piped && !full {
+        format::bound_output(
+            rendered,
+            format::DEFAULT_PIPED_MAX_LINES,
+            format::DEFAULT_PIPED_MAX_CHARS,
+        )
+    } else {
+        rendered.to_string()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1176,7 +1243,7 @@ pub(crate) fn resolve_note(db: &Db, id: &str) -> Result<NoteRow> {
     }
     let candidates = prefix_ids(db, "notes", id)?;
     match candidates.as_slice() {
-        [] => bail!("no note matching id or prefix {id}"),
+        [] => bail!("no note matching id or prefix {id}\nTry: tape notes  |  tape guide notes"),
         [full] => match db.get_note(full)? {
             Some(note) => Ok(note),
             None => bail!("note {full} disappeared while resolving"),
@@ -1199,7 +1266,7 @@ pub(crate) fn resolve_session_id(db: &Db, id: &str) -> Result<String> {
     }
     let candidates = prefix_ids(db, "sessions", id)?;
     match candidates.as_slice() {
-        [] => bail!("no session matching id or prefix {id}"),
+        [] => bail!("no session matching id or prefix {id}\nTry: tape list --limit 10  |  tape guide list"),
         [full] => Ok(full.clone()),
         _ => bail!(
             "ambiguous session id prefix '{id}': matches {} (pass a longer prefix)",
@@ -1268,6 +1335,8 @@ fn emit_notes(db: &Db, repo: Option<&str>, json: bool) -> Result<()> {
             "{}",
             format::to_json(&json!({ "notes": notes, "edges": edges_by_note }))?
         );
+    } else if notes.is_empty() {
+        println!("no notes — try: tape pin \"<rule>\" (or: tape guide notes)");
     } else {
         println!("{}", format::render_notes(&notes, &edges_by_note));
     }
@@ -1279,7 +1348,26 @@ fn emit_notes(db: &Db, repo: Option<&str>, json: bool) -> Result<()> {
 /// Shared by the CLI and the `tape_get` MCP tool so both surfaces stay in
 /// lockstep. The returned string has no trailing newline.
 pub(crate) fn render_get(result: &GetResult) -> String {
+    render_get_with_options(result, false)
+}
+
+/// Like [`render_get`], with `full = true` disabling per-field truncation.
+pub(crate) fn render_get_with_options(result: &GetResult, full: bool) -> String {
     let mut lines: Vec<String> = Vec::new();
+    let msg_snippet = |text: &str| {
+        if full {
+            text.to_string()
+        } else {
+            format::one_line(text, 400)
+        }
+    };
+    let tool_snippet = |text: &str| {
+        if full {
+            text.to_string()
+        } else {
+            format::one_line(text, 2000)
+        }
+    };
     match result.kind.as_str() {
         KIND_MESSAGE => {
             if let Some(message) = result.message.as_ref() {
@@ -1307,7 +1395,7 @@ pub(crate) fn render_get(result: &GetResult) -> String {
                         "[{}] {}: {}",
                         format::format_timestamp(message.timestamp),
                         message.role,
-                        format::one_line(&message.content, 400)
+                        msg_snippet(&message.content)
                     ));
                 }
             }
@@ -1323,7 +1411,7 @@ pub(crate) fn render_get(result: &GetResult) -> String {
                 lines.push(format!("args: {}", call.args));
                 match call.output.as_deref() {
                     Some(output) => {
-                        lines.push(format!("output: {}", format::one_line(output, 2000)))
+                        lines.push(format!("output: {}", tool_snippet(output)))
                     }
                     None => lines.push("output: (none yet)".to_string()),
                 }
@@ -1355,7 +1443,7 @@ pub(crate) fn render_get(result: &GetResult) -> String {
                     "[{}] {}: {}",
                     format::format_timestamp(message.timestamp),
                     message.role,
-                    format::one_line(&message.content, 400)
+                    msg_snippet(&message.content)
                 ));
             }
         }
@@ -1401,6 +1489,7 @@ mod tests {
                 db: None,
                 json: true,
                 no_sync: true,
+                full: false,
                 command,
             },
             config,
@@ -2610,5 +2699,38 @@ mod tests {
         ])
         .unwrap();
         dispatch(&cli_diag, &config).unwrap();
+    }
+
+    #[test]
+    fn cli_parses_guide_and_full_flag() {
+        let cli = Cli::try_parse_from(["tape", "guide"]).unwrap();
+        match cli.command {
+            Command::Guide { topic } => assert!(topic.is_none()),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["tape", "guide", "search", "--json"]).unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Command::Guide { topic } => assert_eq!(topic.as_deref(), Some("search")),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["tape", "get", "abc", "--full"]).unwrap();
+        assert!(cli.full);
+        assert!(matches!(cli.command, Command::Get { .. }));
+    }
+
+    #[test]
+    fn get_missing_id_error_includes_next_command_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let _ = Db::open(&config.db_path).unwrap();
+
+        let cli = Cli::try_parse_from(["tape", "--no-sync", "get", "deadbeef"]).unwrap();
+        let err = dispatch(&cli, &config).unwrap_err().to_string();
+        assert!(err.contains("no item matching id or prefix deadbeef"), "{err}");
+        assert!(err.contains("Try: tape list --limit 10"), "{err}");
+        assert!(err.contains("tape guide search"), "{err}");
     }
 }
