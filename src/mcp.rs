@@ -3127,8 +3127,9 @@ mod tests {
             .unwrap();
         };
         insert_msg("m-root", "root-s", "mcpdedupe root message", 1);
-        insert_msg("m-c1", "child-1", "mcpdedupe child one message", 2);
-        insert_msg("m-c2", "child-2", "mcpdedupe child two message", 3);
+        insert_msg("m-root-2", "root-s", "mcpdedupe root second", 2);
+        insert_msg("m-c1", "child-1", "mcpdedupe child one message", 3);
+        insert_msg("m-c2", "child-2", "mcpdedupe child two message", 4);
         db.insert_note(&NoteRow {
             id: "n-mcp".to_string(),
             content: "mcpdedupe pinned note".to_string(),
@@ -3171,6 +3172,19 @@ mod tests {
                         "arguments": { "query": "mcpdedupe", "roots_only": true, "no_sync": true }
                     }),
                 ),
+                request(
+                    4,
+                    "tools/call",
+                    json!({
+                        "name": "tape_search",
+                        "arguments": {
+                            "query": "mcpdedupe",
+                            "roots_only": true,
+                            "no_dedupe": true,
+                            "no_sync": true
+                        }
+                    }),
+                ),
             ],
         );
 
@@ -3190,8 +3204,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             no_dedupe_text.lines().count(),
-            4,
-            "no_dedupe should return all 4 hits: {no_dedupe_text}"
+            5,
+            "no_dedupe should return all 5 hits: {no_dedupe_text}"
         );
 
         let roots_text = responses[2]["result"]["content"][0]["text"]
@@ -3200,11 +3214,24 @@ mod tests {
         assert_eq!(
             roots_text.lines().count(),
             2,
-            "roots_only should keep root + note: {roots_text}"
+            "roots_only should dedupe root hits and keep note: {roots_text}"
         );
         assert!(roots_text.contains("m-root"));
         assert!(roots_text.contains("n-mcp"));
         assert!(!roots_text.contains("m-c1"));
         assert!(!roots_text.contains("m-c2"));
+
+        let roots_all_text = responses[3]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            roots_all_text.lines().count(),
+            3,
+            "roots_only + no_dedupe should keep both root hits + note: {roots_all_text}"
+        );
+        assert!(roots_all_text.contains("m-root-2"));
+        assert!(roots_all_text.contains("n-mcp"));
+        assert!(!roots_all_text.contains("m-c1"));
+        assert!(!roots_all_text.contains("m-c2"));
     }
 }

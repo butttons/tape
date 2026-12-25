@@ -2216,11 +2216,29 @@ mod tests {
                 query,
                 tools,
                 limit,
+                roots_only,
+                no_dedupe,
                 ..
             } => {
                 assert_eq!(query, "deploy");
                 assert!(tools);
                 assert_eq!(limit, 3);
+                assert!(!roots_only);
+                assert!(!no_dedupe);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["tape", "search", "deploy", "--roots-only", "--no-dedupe"])
+            .unwrap();
+        match cli.command {
+            Command::Search {
+                roots_only,
+                no_dedupe,
+                ..
+            } => {
+                assert!(roots_only);
+                assert!(no_dedupe);
             }
             other => panic!("unexpected command: {other:?}"),
         }

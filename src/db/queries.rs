@@ -430,7 +430,7 @@ impl Db {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let dedupe = filter.dedupe_trees && !filter.roots_only;
+        let dedupe = filter.dedupe_trees;
         let fetch_limit = if dedupe {
             limit.saturating_mul(8).max(200)
         } else {
@@ -1725,7 +1725,9 @@ impl SessionRow {
     fn from_row_with_preview(row: &Row<'_>) -> rusqlite::Result<Self> {
         let mut session = Self::from_row_at(row, 0)?;
         let preview: Option<String> = row.get(14)?;
-        session.first_user_preview = preview.filter(|s| !s.trim().is_empty());
+        session.first_user_preview = preview
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| !s.is_empty());
         Ok(session)
     }
 
@@ -2605,10 +2607,12 @@ mod tests {
             );
         }
 
-        // Valid boolean OR still matches both messages.
+        // Valid boolean OR still matches both messages (dedupe disabled here so
+        // both hits in the same session stay visible).
         let or_hits = db
             .search(&SearchFilter {
                 query: "alpha OR gamma".to_string(),
+                dedupe_trees: false,
                 ..Default::default()
             })
             .unwrap();
@@ -3668,28 +3672,31 @@ mod tests {
         db.insert_note(&note("n-dedupe", "remember dedupetoken convention"))
             .unwrap();
 
+        assert!(
+            SearchFilter::default().dedupe_trees,
+            "dedupe_trees must default to true"
+        );
+        assert!(!SearchFilter::default().roots_only);
+
         // 1. no_dedupe (dedupe_trees = false, roots_only = false): returns all 6 hits
         let all_hits = db
             .search(&SearchFilter {
                 query: "dedupetoken".to_string(),
                 include_tools: true,
                 limit: Some(20),
-                roots_only: false,
                 dedupe_trees: false,
                 ..Default::default()
             })
             .unwrap();
         assert_eq!(all_hits.len(), 6, "expected all 6 hits: {all_hits:?}");
 
-        // 2. dedupe_trees = true: collapses tree A into 1 hit (preferring root-a),
-        //    keeps root-b and the note => 3 hits total
+        // 2. Default dedupe_trees = true: collapses tree A into 1 hit (preferring
+        //    root-a), keeps root-b and the note => 3 hits total
         let deduped = db
             .search(&SearchFilter {
                 query: "dedupetoken".to_string(),
                 include_tools: true,
                 limit: Some(20),
-                roots_only: false,
-                dedupe_trees: true,
                 ..Default::default()
             })
             .unwrap();
@@ -3702,7 +3709,8 @@ mod tests {
         assert!(ids.contains(&"m-root-b"), "should keep root B: {ids:?}");
         assert!(ids.contains(&"n-dedupe"), "should keep note: {ids:?}");
 
-        // 3. roots_only = true: excludes subagent messages & tool calls, keeps roots & note
+        // 3. roots_only = true (with dedupe disabled): excludes subagent messages
+        //    & tool calls, keeps root hits & the note
         let roots = db
             .search(&SearchFilter {
                 query: "dedupetoken".to_string(),
@@ -3728,8 +3736,6 @@ mod tests {
                 query: "dedupetoken".to_string(),
                 include_tools: true,
                 limit: Some(2),
-                roots_only: false,
-                dedupe_trees: true,
                 ..Default::default()
             })
             .unwrap();
@@ -3743,6 +3749,83 @@ mod tests {
             2,
             "limit=2 should return 2 distinct trees/notes"
         );
+    }
+
+    #[test]
+    fn search_roots_only_still_honors_dedupe_trees() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_session(&session("root-a", 1_000)).unwrap();
+        let mut child = session("child-a", 1_100);
+        child.parent_session_id = Some("root-a".to_string());
+        child.root_session_id = Some("root-a".to_string());
+        db.insert_session(&child).unwrap();
+
+        db.insert_message(&message(
+            "m-root-1",
+            "root-a",
+            "user",
+            "rootonlytoken first root message",
+        ))
+        .unwrap();
+        db.insert_message(&message(
+            "m-root-2",
+            "root-a",
+            "assistant",
+            "rootonlytoken second root message",
+        ))
+        .unwrap();
+        db.insert_message(&message(
+            "m-child-1",
+            "child-a",
+            "assistant",
+            "rootonlytoken subagent message",
+        ))
+        .unwrap();
+
+        // Default: one hit per session tree, preferring the root session hit.
+        let default_hits = db
+            .search(&SearchFilter {
+                query: "rootonlytoken".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(default_hits.len(), 1, "{default_hits:?}");
+        assert_eq!(default_hits[0].session_id.as_deref(), Some("root-a"));
+
+        // roots_only still dedupes multiple matching hits inside one root session.
+        let roots_deduped = db
+            .search(&SearchFilter {
+                query: "rootonlytoken".to_string(),
+                roots_only: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(roots_deduped.len(), 1, "{roots_deduped:?}");
+        assert_eq!(roots_deduped[0].session_id.as_deref(), Some("root-a"));
+
+        // roots_only + no_dedupe returns every root-session hit, but no child hits.
+        let roots_all = db
+            .search(&SearchFilter {
+                query: "rootonlytoken".to_string(),
+                roots_only: true,
+                dedupe_trees: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(roots_all.len(), 2, "{roots_all:?}");
+        assert!(roots_all
+            .iter()
+            .all(|h| h.session_id.as_deref() == Some("root-a")));
+
+        // no_dedupe alone includes the child hit as well.
+        let all_hits = db
+            .search(&SearchFilter {
+                query: "rootonlytoken".to_string(),
+                dedupe_trees: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(all_hits.len(), 3, "{all_hits:?}");
     }
 
     #[test]
@@ -3781,8 +3864,10 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let s_with_user = session("s-user", 2_000);
         let s_no_user = session("s-nouser", 1_000);
+        let s_multiline = session("s-multi", 500);
         db.insert_session(&s_with_user).unwrap();
         db.insert_session(&s_no_user).unwrap();
+        db.insert_session(&s_multiline).unwrap();
 
         // Assistant message arrives before user message; preview must still pick user.
         let mut m_asst = message("m-asst", "s-user", "assistant", "hello there");
@@ -3801,8 +3886,18 @@ mod tests {
         m_only_asst.timestamp = 1_001;
         db.insert_message(&m_only_asst).unwrap();
 
+        // Multiline/tabbed first user message in s-multiline.
+        let mut m_multi = message(
+            "m-multi",
+            "s-multi",
+            "user",
+            "  First line\n\tsecond   line  ",
+        );
+        m_multi.timestamp = 501;
+        db.insert_message(&m_multi).unwrap();
+
         let listed = db.list_sessions(&ListSessionsFilter::default()).unwrap();
-        assert_eq!(listed.len(), 2);
+        assert_eq!(listed.len(), 3);
         assert_eq!(listed[0].id, "s-user");
         let preview = listed[0].first_user_preview.as_deref().unwrap();
         assert!(preview.starts_with("Fix the flaky search ranking"));
@@ -3810,5 +3905,11 @@ mod tests {
 
         assert_eq!(listed[1].id, "s-nouser");
         assert!(listed[1].first_user_preview.is_none());
+
+        assert_eq!(listed[2].id, "s-multi");
+        assert_eq!(
+            listed[2].first_user_preview.as_deref(),
+            Some("First line second line")
+        );
     }
 }

@@ -250,7 +250,7 @@ pub struct ListSessionsFilter {
 }
 
 /// Filters for `tape search`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchFilter {
     pub query: String,
     pub include_tools: bool,
@@ -260,6 +260,8 @@ pub struct SearchFilter {
     /// Exclude message/tool hits from child/subagent sessions (notes still appear).
     pub roots_only: bool,
     /// Deduplicate non-note hits by `coalesce(root_session_id, session_id)`.
+    ///
+    /// Defaults to `true`; set to `false` for `--no-dedupe`.
     pub dedupe_trees: bool,
 }
 
@@ -301,6 +303,21 @@ pub struct DiagnoseFilter {
     pub query: String,
     pub repo: Option<String>,
     pub limit: Option<usize>,
+}
+
+impl Default for SearchFilter {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            include_tools: false,
+            repo: None,
+            author: None,
+            limit: None,
+            roots_only: false,
+            dedupe_trees: true,
+        }
+    }
+}
 }
 
 /// Bundle returned by [`Db::get_session_with_data`]:

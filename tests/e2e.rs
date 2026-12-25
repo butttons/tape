@@ -382,6 +382,12 @@ fn ingest_search_get_and_read_only_sql() {
         "expected first_user_preview in list --json: {}",
         sessions[0]
     );
+    let list_table = machine.ok(&["--no-sync", "list"]);
+    assert!(list_table.contains("PREVIEW"), "{list_table}");
+    assert!(
+        list_table.contains("how do we deploy the wrangler"),
+        "{list_table}"
+    );
 
     // Default search deduplicates hits within the same session tree.
     let deduped = machine.ok_json(&["--json", "--no-sync", "search", "wrangler"]);
@@ -459,6 +465,160 @@ fn ingest_search_get_and_read_only_sql() {
          VALUES ('n-x', 'x', 'a', 'm', 0)",
     ]);
     assert!(stderr.contains("read-only"), "{stderr}");
+}
+
+#[test]
+fn search_dedupes_subagent_trees_and_roots_only_filters_children() {
+    let machine = Machine::solo("alice");
+    machine.ok_json(&["--json", "init"]);
+
+    let lines = [
+        json!({
+            "type": "session",
+            "id": "root-1",
+            "project_path": "/tmp/tape-demo",
+            "repo_slug": REPO,
+            "git_branch": "main",
+            "started_at": 1_700_000_000_000i64
+        }),
+        json!({
+            "type": "message",
+            "id": "m-root-1",
+            "session_id": "root-1",
+            "role": "user",
+            "content": "dedupetoken\n  first   line",
+            "timestamp": 1_700_000_000_100i64
+        }),
+        json!({
+            "type": "message",
+            "id": "m-root-2",
+            "session_id": "root-1",
+            "role": "assistant",
+            "content": "dedupetoken root follow-up",
+            "timestamp": 1_700_000_000_200i64
+        }),
+        json!({
+            "type": "session",
+            "id": "child-1",
+            "parent_session_id": "root-1",
+            "root_session_id": "root-1",
+            "project_path": "/tmp/tape-demo",
+            "repo_slug": REPO,
+            "git_branch": "main",
+            "started_at": 1_700_000_000_250i64
+        }),
+        json!({
+            "type": "message",
+            "id": "m-child-1",
+            "session_id": "child-1",
+            "role": "assistant",
+            "content": "dedupetoken child secret",
+            "timestamp": 1_700_000_000_300i64
+        }),
+        json!({
+            "type": "session",
+            "id": "root-2",
+            "project_path": "/tmp/tape-demo",
+            "repo_slug": REPO,
+            "git_branch": "main",
+            "started_at": 1_700_000_001_000i64
+        }),
+        json!({
+            "type": "message",
+            "id": "m-root-3",
+            "session_id": "root-2",
+            "role": "user",
+            "content": "dedupetoken second tree",
+            "timestamp": 1_700_000_001_100i64
+        }),
+    ];
+    let stream = lines
+        .iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    machine.ok_json_stdin(&["--json", "ingest", "--harness", "custom-agent"], &stream);
+
+    // Preview is collapsed to one line even in JSON output.
+    let sessions = machine.ok_json(&["--json", "--no-sync", "list"]);
+    let sessions = sessions.as_array().unwrap();
+    let root_1 = sessions
+        .iter()
+        .find(|s| s["id"] == json!("root-1"))
+        .expect("root-1 session");
+    assert_eq!(
+        root_1["first_user_preview"],
+        json!("dedupetoken first line")
+    );
+    assert!(!root_1["first_user_preview"]
+        .as_str()
+        .unwrap()
+        .contains('\n'));
+
+    // Default search: one hit per session tree (root-1 and root-2), no child hit.
+    let default_hits = machine.ok_json(&["--json", "--no-sync", "search", "dedupetoken"]);
+    let default_hits = default_hits.as_array().unwrap();
+    assert_eq!(default_hits.len(), 2, "{default_hits:?}");
+    let mut trees: Vec<&str> = default_hits
+        .iter()
+        .map(|hit| hit["root_session_id"].as_str().unwrap())
+        .collect();
+    trees.sort_unstable();
+    assert_eq!(trees, vec!["root-1", "root-2"]);
+    assert!(default_hits
+        .iter()
+        .all(|hit| hit["session_id"] != json!("child-1")));
+
+    // --no-dedupe returns every matching hit, including the child session.
+    let all_hits = machine.ok_json(&[
+        "--json",
+        "--no-sync",
+        "search",
+        "--no-dedupe",
+        "dedupetoken",
+    ]);
+    let all_hits = all_hits.as_array().unwrap();
+    assert_eq!(all_hits.len(), 4, "{all_hits:?}");
+    assert!(all_hits
+        .iter()
+        .any(|hit| hit["session_id"] == json!("child-1")));
+
+    // --roots-only excludes child hits and still dedupes within a root session.
+    let root_hits = machine.ok_json(&[
+        "--json",
+        "--no-sync",
+        "search",
+        "--roots-only",
+        "dedupetoken",
+    ]);
+    let root_hits = root_hits.as_array().unwrap();
+    assert_eq!(root_hits.len(), 2, "{root_hits:?}");
+    assert!(root_hits
+        .iter()
+        .all(|hit| hit["session_id"] != json!("child-1")));
+
+    // Combining --roots-only with --no-dedupe shows all root-session hits.
+    let root_all = machine.ok_json(&[
+        "--json",
+        "--no-sync",
+        "search",
+        "--roots-only",
+        "--no-dedupe",
+        "dedupetoken",
+    ]);
+    let root_all = root_all.as_array().unwrap();
+    assert_eq!(root_all.len(), 3, "{root_all:?}");
+    assert!(root_all
+        .iter()
+        .all(|hit| hit["session_id"] != json!("child-1")));
+    assert_eq!(
+        root_all
+            .iter()
+            .filter(|hit| hit["session_id"] == json!("root-1"))
+            .count(),
+        2
+    );
 }
 
 // ---------------------------------------------------------------------------
