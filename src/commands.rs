@@ -89,6 +89,12 @@ pub enum Command {
         /// Maximum number of hits.
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Exclude message/tool hits from child/subagent sessions (notes still appear).
+        #[arg(long)]
+        roots_only: bool,
+        /// Return all matching hits instead of deduplicating by session tree.
+        #[arg(long)]
+        no_dedupe: bool,
     },
 
     /// Show one item by exact id or unique prefix.
@@ -424,6 +430,8 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
             repo,
             author,
             limit,
+            roots_only,
+            no_dedupe,
         } => {
             let db = open_db(config, no_sync)?;
             let hits = db.search(&SearchFilter {
@@ -432,6 +440,8 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
                 repo: repo.clone(),
                 author: author.clone(),
                 limit: Some(*limit),
+                roots_only: *roots_only,
+                dedupe_trees: !*no_dedupe,
             })?;
             if json {
                 println!("{}", format::to_json(&hits)?);
@@ -1418,6 +1428,7 @@ mod tests {
             machine_id: "test-machine".to_string(),
             started_at: 1_700_000_000_000,
             meta: None,
+            first_user_preview: None,
         })
         .unwrap();
         db.insert_message(&MessageRow {
@@ -2401,6 +2412,7 @@ mod tests {
                 machine_id: "m1".to_string(),
                 started_at: old_ts,
                 meta: None,
+                first_user_preview: None,
             })
             .unwrap();
             db.insert_message(&crate::db::MessageRow {

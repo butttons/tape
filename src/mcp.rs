@@ -462,12 +462,16 @@ fn tool_context(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Resu
 fn tool_search(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result<String> {
     let no_sync = args.bool_or("no_sync", default_no_sync)?;
     let db = open_db(config, no_sync)?;
+    let roots_only = args.bool_or("roots_only", false)?;
+    let no_dedupe = args.bool_or("no_dedupe", false)?;
     let hits = db.search(&SearchFilter {
         query: args.required_str("query")?,
         include_tools: args.bool_or("tools", false)?,
         repo: args.optional_str("repo")?,
         author: args.optional_str("author")?,
         limit: Some(args.usize_or("limit", 20)?),
+        roots_only,
+        dedupe_trees: !no_dedupe,
     })?;
     Ok(format::render_search_hits(&hits))
 }
@@ -850,6 +854,14 @@ fn tool_definitions() -> Value {
                         "type": "integer",
                         "minimum": 1,
                         "description": "Maximum hits (default 20)."
+                    },
+                    "roots_only": {
+                        "type": "boolean",
+                        "description": "Exclude message/tool hits from child/subagent sessions (notes still appear)."
+                    },
+                    "no_dedupe": {
+                        "type": "boolean",
+                        "description": "Return all matching hits instead of deduplicating by session tree."
                     },
                     "no_sync": {
                         "type": "boolean",
@@ -1925,6 +1937,7 @@ mod tests {
             machine_id: "test-machine".to_string(),
             started_at: 1_700_000_000_000,
             meta: None,
+            first_user_preview: None,
         })
         .unwrap();
         db.insert_message(&MessageRow {
@@ -3068,5 +3081,130 @@ mod tests {
             "got: {diag_text}"
         );
         assert_eq!(responses[2]["result"]["isError"], json!(true));
+    }
+
+    #[test]
+    fn tool_search_supports_roots_only_and_no_dedupe() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let db = Db::open(&config.db_path).unwrap();
+
+        let make_session = |id: &str, parent: Option<&str>| SessionRow {
+            id: id.to_string(),
+            parent_session_id: parent.map(str::to_string),
+            root_session_id: parent.map(|_| "root-s".to_string()),
+            parent_tool_call_id: None,
+            agent_name: None,
+            harness: "pi".to_string(),
+            native_id: None,
+            repo_slug: Some(REPO.to_string()),
+            project_path: "/tmp/tape".to_string(),
+            git_branch: Some("main".to_string()),
+            author_id: "tester".to_string(),
+            machine_id: "test-machine".to_string(),
+            started_at: 1_700_000_000_000,
+            meta: None,
+            first_user_preview: None,
+        };
+        db.insert_session(&make_session("root-s", None)).unwrap();
+        db.insert_session(&make_session("child-1", Some("root-s")))
+            .unwrap();
+        db.insert_session(&make_session("child-2", Some("root-s")))
+            .unwrap();
+
+        let insert_msg = |id: &str, sess: &str, content: &str, ts: i64| {
+            db.insert_message(&crate::db::MessageRow {
+                id: id.to_string(),
+                session_id: sess.to_string(),
+                parent_id: None,
+                role: "user".to_string(),
+                content: content.to_string(),
+                author_id: "tester".to_string(),
+                machine_id: "test-machine".to_string(),
+                timestamp: ts,
+                meta: None,
+            })
+            .unwrap();
+        };
+        insert_msg("m-root", "root-s", "mcpdedupe root message", 1);
+        insert_msg("m-c1", "child-1", "mcpdedupe child one message", 2);
+        insert_msg("m-c2", "child-2", "mcpdedupe child two message", 3);
+        db.insert_note(&NoteRow {
+            id: "n-mcp".to_string(),
+            content: "mcpdedupe pinned note".to_string(),
+            scope: "personal".to_string(),
+            repo_slug: Some(REPO.to_string()),
+            source_msg_id: None,
+            supersedes_id: None,
+            is_tombstone: false,
+            author_id: "tester".to_string(),
+            machine_id: "test-machine".to_string(),
+            created_at: 4,
+        })
+        .unwrap();
+        drop(db);
+
+        let responses = run_session(
+            &config,
+            &[
+                request(
+                    1,
+                    "tools/call",
+                    json!({
+                        "name": "tape_search",
+                        "arguments": { "query": "mcpdedupe", "no_sync": true }
+                    }),
+                ),
+                request(
+                    2,
+                    "tools/call",
+                    json!({
+                        "name": "tape_search",
+                        "arguments": { "query": "mcpdedupe", "no_dedupe": true, "no_sync": true }
+                    }),
+                ),
+                request(
+                    3,
+                    "tools/call",
+                    json!({
+                        "name": "tape_search",
+                        "arguments": { "query": "mcpdedupe", "roots_only": true, "no_sync": true }
+                    }),
+                ),
+            ],
+        );
+
+        let default_text = responses[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            default_text.lines().count(),
+            2,
+            "default should dedupe tree + keep note: {default_text}"
+        );
+        assert!(default_text.contains("m-root"));
+        assert!(default_text.contains("n-mcp"));
+
+        let no_dedupe_text = responses[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            no_dedupe_text.lines().count(),
+            4,
+            "no_dedupe should return all 4 hits: {no_dedupe_text}"
+        );
+
+        let roots_text = responses[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            roots_text.lines().count(),
+            2,
+            "roots_only should keep root + note: {roots_text}"
+        );
+        assert!(roots_text.contains("m-root"));
+        assert!(roots_text.contains("n-mcp"));
+        assert!(!roots_text.contains("m-c1"));
+        assert!(!roots_text.contains("m-c2"));
     }
 }

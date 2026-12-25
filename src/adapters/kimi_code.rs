@@ -403,6 +403,7 @@ fn insert_session(
         machine_id: ctx.machine_id.clone(),
         started_at,
         meta,
+        first_user_preview: None,
     })?;
     if added {
         stats.sessions_added += 1;

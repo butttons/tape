@@ -310,6 +310,7 @@ mod tests {
             machine_id: "machine-a".to_string(),
             started_at: 1,
             meta: Some(json!({"token": "AKIAIOSFODNN7EXAMPLE"})),
+            first_user_preview: None,
         };
         scrub_session(&mut session);
         assert!(session.project_path.contains("[REDACTED:github_token]"));

@@ -22,6 +22,7 @@ fn session(id: &str) -> SessionRow {
         machine_id: "test-machine".to_string(),
         started_at: 1_700_000_000_000,
         meta: Some(serde_json::json!({"source": "smoke-test"})),
+        first_user_preview: None,
     }
 }
 

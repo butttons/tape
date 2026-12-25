@@ -539,6 +539,7 @@ fn build_session(
         } else {
             Some(Value::Object(meta))
         },
+        first_user_preview: None,
     };
     let added = db.insert_session(&row)?;
     Ok((

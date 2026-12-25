@@ -210,10 +210,17 @@ pub fn render_sessions(sessions: &[SessionRow]) -> String {
         "REPO".to_string(),
         "BRANCH".to_string(),
         "ID".to_string(),
+        "PREVIEW".to_string(),
     ];
     let rows: Vec<Vec<String>> = sessions
         .iter()
         .map(|session| {
+            let preview = session
+                .first_user_preview
+                .as_deref()
+                .map(|p| one_line(p, 60))
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| "-".to_string());
             vec![
                 format_timestamp_short(session.started_at),
                 session.harness.clone(),
@@ -224,6 +231,7 @@ pub fn render_sessions(sessions: &[SessionRow]) -> String {
                     .clone()
                     .unwrap_or_else(|| "-".to_string()),
                 short_id(&session.id),
+                preview,
             ]
         })
         .collect();
@@ -726,6 +734,7 @@ mod tests {
             machine_id: "m1".to_string(),
             started_at: when,
             meta: None,
+            first_user_preview: None,
         }
     }
 
@@ -921,5 +930,39 @@ mod tests {
             .collect();
         assert_eq!(tiny_lines.len(), 1);
         assert!(tiny_budget.contains("- ... (9 more; run `tape notes`)"));
+    }
+
+    #[test]
+    fn render_sessions_includes_preview_column_and_handles_missing() {
+        let mut s1 = session("sess-1111", None, None, 1_700_000_000_000);
+        s1.first_user_preview = Some("Fix\n  the flaky\tsearch ranking test".to_string());
+        let s2 = session("sess-2222", None, None, 1_700_000_001_000);
+
+        let rendered = render_sessions(&[s1.clone(), s2.clone()]);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(
+            lines[0].contains("PREVIEW"),
+            "header missing PREVIEW: {}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("Fix the flaky search ranking test"),
+            "preview should be collapsed to one line: {}",
+            lines[1]
+        );
+        assert!(
+            lines[2].ends_with('-'),
+            "session without user message should show '-': {}",
+            lines[2]
+        );
+
+        let json_s1 = to_json(&s1).unwrap();
+        assert!(json_s1.contains("\"first_user_preview\""));
+        let json_s2 = to_json(&s2).unwrap();
+        assert!(
+            !json_s2.contains("\"first_user_preview\""),
+            "None preview should be omitted in JSON: {json_s2}"
+        );
     }
 }

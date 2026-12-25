@@ -132,6 +132,9 @@ pub struct SessionRow {
     pub machine_id: String,
     pub started_at: i64,
     pub meta: Option<Value>,
+    /// First user message snippet, populated only by `list_sessions`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_user_preview: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -254,6 +257,10 @@ pub struct SearchFilter {
     pub repo: Option<String>,
     pub author: Option<String>,
     pub limit: Option<usize>,
+    /// Exclude message/tool hits from child/subagent sessions (notes still appear).
+    pub roots_only: bool,
+    /// Deduplicate non-note hits by `coalesce(root_session_id, session_id)`.
+    pub dedupe_trees: bool,
 }
 
 /// One session that touched a requested file (via `touched_file` edges).

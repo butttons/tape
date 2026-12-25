@@ -186,6 +186,7 @@ pub fn resolve_context(db: &Db, opts: &ContextOptions) -> Result<ContextReport> 
             repo: repo_slug.clone(),
             author: None,
             limit: Some(limit),
+            ..Default::default()
         })?;
         let mut block = String::new();
         if hits.is_empty() {
@@ -716,6 +717,7 @@ mod tests {
             machine_id: "m1".to_string(),
             started_at: 1_700_000_000_000,
             meta: None,
+            first_user_preview: None,
         })
         .unwrap();
         db.insert_message(&MessageRow {

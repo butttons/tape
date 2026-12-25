@@ -38,6 +38,10 @@ const SESSION_COLS: &str = "id, parent_session_id, root_session_id, parent_tool_
      agent_name, harness, native_id, repo_slug, project_path, git_branch, author_id, \
      machine_id, started_at, json(meta)";
 
+const SESSION_PREVIEW_SUBQUERY: &str = "(SELECT substr(content, 1, 140) FROM messages \
+     WHERE session_id = sessions.id AND role = 'user' \
+     ORDER BY timestamp ASC, rowid ASC LIMIT 1) AS first_user_preview";
+
 const MESSAGE_COLS: &str = "id, session_id, parent_id, role, content, author_id, machine_id, \
      timestamp, json(meta)";
 
@@ -358,7 +362,7 @@ impl Db {
                 .optional()?
                 .unwrap_or_else(|| tree_id.to_string());
             let sql = format!(
-                "SELECT {SESSION_COLS} FROM sessions
+                "SELECT {SESSION_COLS}, {SESSION_PREVIEW_SUBQUERY} FROM sessions
                  WHERE (id = ?1 OR root_session_id = ?1)
                    AND {repo_filter}
                    AND (?3 IS NULL OR harness = ?3)
@@ -368,7 +372,7 @@ impl Db {
             );
             let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(params![root, repo, harness, limit], |row| {
-                SessionRow::from_row(row)
+                SessionRow::from_row_with_preview(row)
             })?;
             return Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?);
         }
@@ -379,7 +383,7 @@ impl Db {
             "parent_session_id IS NULL"
         };
         let sql = format!(
-            "SELECT {SESSION_COLS} FROM sessions
+            "SELECT {SESSION_COLS}, {SESSION_PREVIEW_SUBQUERY} FROM sessions
              WHERE {parent_clause}
                AND {repo_filter}
                AND (?2 IS NULL OR harness = ?2)
@@ -389,7 +393,7 @@ impl Db {
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params![repo, harness, limit], |row| {
-            SessionRow::from_row(row)
+            SessionRow::from_row_with_preview(row)
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -423,32 +427,50 @@ impl Db {
 
     fn run_search_query(&self, query: &str, filter: &SearchFilter) -> Result<Vec<SearchHit>> {
         let limit = filter.limit.unwrap_or(20) as i64;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let dedupe = filter.dedupe_trees && !filter.roots_only;
+        let fetch_limit = if dedupe {
+            limit.saturating_mul(8).max(200)
+        } else {
+            limit
+        };
+        let root_clause = if filter.roots_only {
+            "AND s.parent_session_id IS NULL"
+        } else {
+            ""
+        };
         let repo = filter.repo.as_deref();
         let author = filter.author.as_deref();
 
-        let mut scored: Vec<(f64, SearchHit)> = Vec::new();
+        // (bm25 score, is_root_session, hit)
+        let mut scored: Vec<(f64, bool, SearchHit)> = Vec::new();
 
         let message_sql = format!(
             "SELECT m.id, m.session_id, COALESCE(s.root_session_id, s.id),
                     s.repo_slug, m.author_id,
                     m.role, m.timestamp,
                     snippet(messages_fts, 0, '[', ']', '...', 12) AS snip,
-                    bm25(messages_fts) AS score
+                    bm25(messages_fts) AS score,
+                    CASE WHEN s.parent_session_id IS NULL THEN 1 ELSE 0 END AS is_root
              FROM messages_fts
              JOIN messages m ON m.rowid = messages_fts.rowid
              LEFT JOIN sessions s ON s.id = m.session_id
              WHERE messages_fts MATCH ?1
                AND {repo_filter}
                AND (?3 IS NULL OR m.author_id = ?3)
+               {root_clause}
              ORDER BY score
              LIMIT ?4",
             repo_filter = repo_match!(2, "s.repo_slug"),
         );
         {
             let mut stmt = self.conn.prepare(&message_sql)?;
-            let rows = stmt.query_map(params![query, repo, author, limit], |row| {
+            let rows = stmt.query_map(params![query, repo, author, fetch_limit], |row| {
                 Ok((
                     row.get::<_, f64>(8)?,
+                    row.get::<_, i64>(9)? != 0,
                     SearchHit {
                         kind: KIND_MESSAGE.to_string(),
                         id: row.get(0)?,
@@ -473,19 +495,21 @@ impl Db {
                         s.repo_slug, tc.author_id,
                         tc.name, tc.timestamp,
                         snippet(tool_outputs_fts, 1, '[', ']', '...', 12) AS snip,
-                        bm25(tool_outputs_fts) AS score
+                        bm25(tool_outputs_fts) AS score,
+                        CASE WHEN s.parent_session_id IS NULL THEN 1 ELSE 0 END AS is_root
                  FROM tool_outputs_fts
                  JOIN tool_calls tc ON tc.rowid = tool_outputs_fts.rowid
                  LEFT JOIN sessions s ON s.id = tc.session_id
                  WHERE tool_outputs_fts MATCH ?1
                    AND {repo_filter}
                    AND (?3 IS NULL OR tc.author_id = ?3)
+                   {root_clause}
                  ORDER BY score
                  LIMIT ?4",
                 repo_filter = repo_match!(2, "s.repo_slug"),
             );
             let mut stmt = self.conn.prepare(&tool_sql)?;
-            let rows = stmt.query_map(params![query, repo, author, limit], |row| {
+            let rows = stmt.query_map(params![query, repo, author, fetch_limit], |row| {
                 let name: String = row.get(5)?;
                 let snippet: Option<String> = row.get(7)?;
                 let snippet = match snippet {
@@ -494,6 +518,7 @@ impl Db {
                 };
                 Ok((
                     row.get::<_, f64>(8)?,
+                    row.get::<_, i64>(9)? != 0,
                     SearchHit {
                         kind: KIND_TOOL_CALL.to_string(),
                         id: row.get(0)?,
@@ -530,6 +555,7 @@ impl Db {
             let rows = stmt.query_map(params![query, repo, author, limit], |row| {
                 Ok((
                     row.get::<_, f64>(6)?,
+                    true,
                     SearchHit {
                         kind: KIND_NOTE.to_string(),
                         id: row.get(0)?,
@@ -548,9 +574,17 @@ impl Db {
             }
         }
 
-        scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
-        scored.truncate(limit as usize);
-        Ok(scored.into_iter().map(|(_, hit)| hit).collect())
+        let mut results: Vec<(f64, SearchHit)> = if dedupe {
+            dedupe_search_hits(scored)
+        } else {
+            scored
+                .into_iter()
+                .map(|(score, _, hit)| (score, hit))
+                .collect()
+        };
+        results.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+        results.truncate(limit as usize);
+        Ok(results.into_iter().map(|(_, hit)| hit).collect())
     }
 
     /// Look up a single item by exact id or unique id prefix.
@@ -1688,6 +1722,13 @@ impl SessionRow {
         Self::from_row_at(row, 0)
     }
 
+    fn from_row_with_preview(row: &Row<'_>) -> rusqlite::Result<Self> {
+        let mut session = Self::from_row_at(row, 0)?;
+        let preview: Option<String> = row.get(14)?;
+        session.first_user_preview = preview.filter(|s| !s.trim().is_empty());
+        Ok(session)
+    }
+
     fn from_row_at(row: &Row<'_>, off: usize) -> rusqlite::Result<Self> {
         Ok(Self {
             id: row.get(off)?,
@@ -1704,6 +1745,7 @@ impl SessionRow {
             machine_id: row.get(off + 11)?,
             started_at: row.get(off + 12)?,
             meta: json_opt(row, off + 13)?,
+            first_user_preview: None,
         })
     }
 }
@@ -1810,6 +1852,76 @@ pub fn deterministic_id(kind: &str, key: &str) -> String {
 /// Stable session id for a harness-native session id.
 pub fn deterministic_session_id(harness: &str, native_id: &str) -> String {
     deterministic_id("session", &format!("{harness}:{native_id}"))
+}
+
+/// Deduplicate non-note search hits by session tree (`coalesce(root_session_id, session_id)`).
+///
+/// For each tree, keeps the best-scoring hit (lower BM25 is better). When both
+/// a root session hit and a subagent hit match, the root hit is preferred if its
+/// score magnitude is within 15% of the subagent's best score. Notes are never
+/// deduplicated.
+fn dedupe_search_hits(candidates: Vec<(f64, bool, SearchHit)>) -> Vec<(f64, SearchHit)> {
+    use std::collections::HashMap;
+
+    const ROOT_PREFERENCE_RATIO: f64 = 0.85;
+
+    type ScoredHit = (f64, SearchHit);
+    #[derive(Default)]
+    struct TreeBest {
+        root: Option<ScoredHit>,
+        sub: Option<ScoredHit>,
+    }
+
+    let mut out: Vec<ScoredHit> = Vec::new();
+    let mut by_tree: HashMap<String, TreeBest> = HashMap::new();
+
+    for (score, is_root, hit) in candidates {
+        if hit.kind == KIND_NOTE {
+            out.push((score, hit));
+            continue;
+        }
+        let Some(tree_key) = hit
+            .root_session_id
+            .as_deref()
+            .or(hit.session_id.as_deref())
+            .map(|s| s.to_string())
+        else {
+            out.push((score, hit));
+            continue;
+        };
+        let entry = by_tree.entry(tree_key).or_default();
+        let slot = if is_root {
+            &mut entry.root
+        } else {
+            &mut entry.sub
+        };
+        let replace = match slot {
+            None => true,
+            Some((best_score, _)) => score < *best_score,
+        };
+        if replace {
+            *slot = Some((score, hit));
+        }
+    }
+
+    for (_tree, best) in by_tree {
+        match (best.root, best.sub) {
+            (Some((rs, rh)), Some((ss, sh))) => {
+                let root_mag = (-rs).max(0.0);
+                let sub_mag = (-ss).max(0.0);
+                if root_mag >= sub_mag * ROOT_PREFERENCE_RATIO {
+                    out.push((rs, rh));
+                } else {
+                    out.push((ss, sh));
+                }
+            }
+            (Some(root), None) => out.push(root),
+            (None, Some(sub)) => out.push(sub),
+            (None, None) => {}
+        }
+    }
+
+    out
 }
 
 /// Turn arbitrary user input into a safe FTS5 MATCH expression.
@@ -2139,6 +2251,7 @@ mod tests {
             machine_id: "m1".to_string(),
             started_at,
             meta: None,
+            first_user_preview: None,
         }
     }
 
@@ -3492,5 +3605,210 @@ mod tests {
             .unwrap();
         assert_eq!(arg_hits.len(), 1);
         assert_eq!(arg_hits[0].session_id, "s4");
+    }
+
+    #[test]
+    fn search_dedupe_trees_and_roots_only() {
+        let db = Db::open_in_memory().unwrap();
+
+        // Root A with two subagents under it
+        let root_a = session("root-a", 1_000);
+        db.insert_session(&root_a).unwrap();
+
+        let mut sub_a1 = session("sub-a1", 1_100);
+        sub_a1.parent_session_id = Some("root-a".to_string());
+        sub_a1.root_session_id = Some("root-a".to_string());
+        db.insert_session(&sub_a1).unwrap();
+
+        let mut sub_a2 = session("sub-a2", 1_200);
+        sub_a2.parent_session_id = Some("root-a".to_string());
+        sub_a2.root_session_id = Some("root-a".to_string());
+        db.insert_session(&sub_a2).unwrap();
+
+        // Root B (separate tree)
+        let root_b = session("root-b", 2_000);
+        db.insert_session(&root_b).unwrap();
+
+        // All match "dedupetoken"
+        db.insert_message(&message(
+            "m-root-a",
+            "root-a",
+            "user",
+            "investigating dedupetoken in root a",
+        ))
+        .unwrap();
+        db.insert_message(&message(
+            "m-sub-a1",
+            "sub-a1",
+            "assistant",
+            "found dedupetoken in subagent one",
+        ))
+        .unwrap();
+        db.insert_message(&message(
+            "m-sub-a2",
+            "sub-a2",
+            "assistant",
+            "found dedupetoken in subagent two",
+        ))
+        .unwrap();
+        db.insert_message(&message(
+            "m-root-b",
+            "root-b",
+            "user",
+            "checking dedupetoken in root b",
+        ))
+        .unwrap();
+
+        // Also a tool call on sub-a1 matching "dedupetoken"
+        let mut tc = tool_call("tc-sub-a1", "sub-a1", "m-sub-a1", "bash");
+        tc.output = Some("dedupetoken tool output".to_string());
+        db.insert_tool_call(&tc).unwrap();
+
+        // And a note matching "dedupetoken"
+        db.insert_note(&note("n-dedupe", "remember dedupetoken convention"))
+            .unwrap();
+
+        // 1. no_dedupe (dedupe_trees = false, roots_only = false): returns all 6 hits
+        let all_hits = db
+            .search(&SearchFilter {
+                query: "dedupetoken".to_string(),
+                include_tools: true,
+                limit: Some(20),
+                roots_only: false,
+                dedupe_trees: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(all_hits.len(), 6, "expected all 6 hits: {all_hits:?}");
+
+        // 2. dedupe_trees = true: collapses tree A into 1 hit (preferring root-a),
+        //    keeps root-b and the note => 3 hits total
+        let deduped = db
+            .search(&SearchFilter {
+                query: "dedupetoken".to_string(),
+                include_tools: true,
+                limit: Some(20),
+                roots_only: false,
+                dedupe_trees: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(deduped.len(), 3, "expected 3 deduped hits: {deduped:?}");
+        let ids: Vec<&str> = deduped.iter().map(|h| h.id.as_str()).collect();
+        assert!(
+            ids.contains(&"m-root-a"),
+            "should prefer root hit in tree A: {ids:?}"
+        );
+        assert!(ids.contains(&"m-root-b"), "should keep root B: {ids:?}");
+        assert!(ids.contains(&"n-dedupe"), "should keep note: {ids:?}");
+
+        // 3. roots_only = true: excludes subagent messages & tool calls, keeps roots & note
+        let roots = db
+            .search(&SearchFilter {
+                query: "dedupetoken".to_string(),
+                include_tools: true,
+                limit: Some(20),
+                roots_only: true,
+                dedupe_trees: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let root_ids: Vec<&str> = roots.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(roots.len(), 3, "expected 3 root/note hits: {root_ids:?}");
+        assert!(root_ids.contains(&"m-root-a"));
+        assert!(root_ids.contains(&"m-root-b"));
+        assert!(root_ids.contains(&"n-dedupe"));
+        assert!(!root_ids.contains(&"m-sub-a1"));
+        assert!(!root_ids.contains(&"m-sub-a2"));
+        assert!(!root_ids.contains(&"tc-sub-a1"));
+
+        // 4. Over-sampling: even with limit = 2 and many hits in tree A, returns 2 distinct items
+        let limited = db
+            .search(&SearchFilter {
+                query: "dedupetoken".to_string(),
+                include_tools: true,
+                limit: Some(2),
+                roots_only: false,
+                dedupe_trees: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(limited.len(), 2);
+        let tree_ids: std::collections::HashSet<Option<&str>> = limited
+            .iter()
+            .map(|h| h.root_session_id.as_deref().or(h.session_id.as_deref()))
+            .collect();
+        assert_eq!(
+            tree_ids.len(),
+            2,
+            "limit=2 should return 2 distinct trees/notes"
+        );
+    }
+
+    #[test]
+    fn dedupe_search_hits_prefers_root_within_margin() {
+        let make_hit = |id: &str, root: &str, sess: &str| SearchHit {
+            kind: KIND_MESSAGE.to_string(),
+            id: id.to_string(),
+            session_id: Some(sess.to_string()),
+            root_session_id: Some(root.to_string()),
+            repo_slug: None,
+            author_id: "alice".to_string(),
+            role_or_name: "user".to_string(),
+            timestamp: 0,
+            snippet: "s".to_string(),
+        };
+
+        // Subagent score -10.0, root score -9.0 (within 15% margin) -> prefer root
+        let chosen = dedupe_search_hits(vec![
+            (-10.0, false, make_hit("sub", "r1", "s1")),
+            (-9.0, true, make_hit("root", "r1", "r1")),
+        ]);
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].1.id, "root");
+
+        // Subagent score -10.0, root score -5.0 (outside 15% margin) -> keep subagent
+        let chosen = dedupe_search_hits(vec![
+            (-10.0, false, make_hit("sub", "r1", "s1")),
+            (-5.0, true, make_hit("root", "r1", "r1")),
+        ]);
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].1.id, "sub");
+    }
+
+    #[test]
+    fn list_sessions_populates_first_user_preview() {
+        let db = Db::open_in_memory().unwrap();
+        let s_with_user = session("s-user", 2_000);
+        let s_no_user = session("s-nouser", 1_000);
+        db.insert_session(&s_with_user).unwrap();
+        db.insert_session(&s_no_user).unwrap();
+
+        // Assistant message arrives before user message; preview must still pick user.
+        let mut m_asst = message("m-asst", "s-user", "assistant", "hello there");
+        m_asst.timestamp = 2_001;
+        db.insert_message(&m_asst).unwrap();
+        let long_user_msg = format!("Fix the flaky search ranking {}", "x".repeat(200));
+        let mut m_user_1 = message("m-user-1", "s-user", "user", &long_user_msg);
+        m_user_1.timestamp = 2_002;
+        db.insert_message(&m_user_1).unwrap();
+        let mut m_user_2 = message("m-user-2", "s-user", "user", "second message");
+        m_user_2.timestamp = 2_003;
+        db.insert_message(&m_user_2).unwrap();
+
+        // Only assistant message in s-nouser
+        let mut m_only_asst = message("m-only-asst", "s-nouser", "assistant", "no user here");
+        m_only_asst.timestamp = 1_001;
+        db.insert_message(&m_only_asst).unwrap();
+
+        let listed = db.list_sessions(&ListSessionsFilter::default()).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, "s-user");
+        let preview = listed[0].first_user_preview.as_deref().unwrap();
+        assert!(preview.starts_with("Fix the flaky search ranking"));
+        assert_eq!(preview.chars().count(), 140);
+
+        assert_eq!(listed[1].id, "s-nouser");
+        assert!(listed[1].first_user_preview.is_none());
     }
 }

@@ -374,9 +374,23 @@ fn ingest_search_get_and_read_only_sql() {
     assert_eq!(sessions[0]["id"], json!("custom-1"));
     assert_eq!(sessions[0]["harness"], json!("custom-agent"));
     assert_eq!(sessions[0]["repo_slug"], json!(REPO));
+    assert!(
+        sessions[0]["first_user_preview"]
+            .as_str()
+            .unwrap()
+            .contains("wrangler"),
+        "expected first_user_preview in list --json: {}",
+        sessions[0]
+    );
 
-    // Message search.
-    let hits = machine.ok_json(&["--json", "--no-sync", "search", "wrangler"]);
+    // Default search deduplicates hits within the same session tree.
+    let deduped = machine.ok_json(&["--json", "--no-sync", "search", "wrangler"]);
+    let deduped = deduped.as_array().unwrap();
+    assert_eq!(deduped.len(), 1, "expected 1 deduped hit: {deduped:?}");
+    assert_eq!(deduped[0]["kind"], json!("message"));
+
+    // Message search with --no-dedupe returns all matching hits in the session.
+    let hits = machine.ok_json(&["--json", "--no-sync", "search", "--no-dedupe", "wrangler"]);
     let hits = hits.as_array().unwrap();
     assert!(hits.len() >= 2, "expected message hits: {hits:?}");
     assert!(hits.iter().all(|hit| hit["kind"] == json!("message")));

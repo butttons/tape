@@ -1121,6 +1121,7 @@ mod tests {
             machine_id: machine.to_string(),
             started_at: 1_700_000_000_000,
             meta: Some(json!({"source": "test"})),
+            first_user_preview: None,
         }
     }
 
