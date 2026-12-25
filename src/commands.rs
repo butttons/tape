@@ -163,7 +163,12 @@ pub enum Command {
     },
 
     /// Run a read-only SQL query against the database.
-    Sql { sql: String },
+    Sql {
+        sql: String,
+        /// Do not truncate or collapse cell values in table output.
+        #[arg(long)]
+        no_truncate: bool,
+    },
 
     /// Print a context block for an agent prompt.
     Context {
@@ -546,7 +551,7 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
             emit_notes(&db, repo.as_deref(), json)?;
         }
 
-        Command::Sql { sql } => {
+        Command::Sql { sql, no_truncate } => {
             if !no_sync {
                 let db = Db::open(&config.db_path)?;
                 adapters::sync_local_all(&db, config)?;
@@ -554,22 +559,9 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
             }
             let (columns, rows) = Db::run_readonly_sql(&config.db_path, sql)?;
             if json {
-                let objects: Vec<serde_json::Value> = rows
-                    .into_iter()
-                    .map(|row| {
-                        let mut object = serde_json::Map::new();
-                        for (idx, column) in columns.iter().enumerate() {
-                            object.insert(
-                                column.clone(),
-                                row.get(idx).cloned().unwrap_or(serde_json::Value::Null),
-                            );
-                        }
-                        serde_json::Value::Object(object)
-                    })
-                    .collect();
-                println!("{}", format::to_json(&objects)?);
+                println!("{}", format::render_sql_json(&columns, &rows)?);
             } else {
-                println!("{}", format::render_sql_table(&columns, &rows));
+                println!("{}", format::render_sql_table_full(&columns, &rows, *no_truncate));
             }
         }
 
@@ -1998,7 +1990,32 @@ mod tests {
 
         let cli = Cli::try_parse_from(["tape", "sql", "select 1"]).unwrap();
         match cli.command {
-            Command::Sql { sql } => assert_eq!(sql, "select 1"),
+            Command::Sql { sql, no_truncate } => {
+                assert_eq!(sql, "select 1");
+                assert!(!no_truncate);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["tape", "--no-sync", "sql", "--no-truncate", "select 1"])
+                .unwrap();
+        assert!(cli.no_sync);
+        match cli.command {
+            Command::Sql { sql, no_truncate } => {
+                assert_eq!(sql, "select 1");
+                assert!(no_truncate);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["tape", "sql", "--no-sync", "select 1"]).unwrap();
+        assert!(cli.no_sync);
+        match cli.command {
+            Command::Sql { sql, no_truncate } => {
+                assert_eq!(sql, "select 1");
+                assert!(!no_truncate);
+            }
             other => panic!("unexpected command: {other:?}"),
         }
 

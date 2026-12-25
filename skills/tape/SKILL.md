@@ -104,13 +104,24 @@ Rules are append-only: nothing is edited or deleted, so `promote`,
 ```sh
 tape sql "SELECT role, count(*) FROM messages GROUP BY role"
 tape sql "SELECT name, args ->> '$.path' AS path FROM tool_calls WHERE name = 'write'"
+tape sql --no-truncate "SELECT sql FROM sqlite_master WHERE type = 'table'"
 tape sql "SELECT content, repo_slug FROM active_notes"
 tape sql "SELECT rel, dst_id FROM edges WHERE rel = 'applies_to_glob'"
 ```
 
-Useful tables: `sessions`, `messages`, `tool_calls` (JSONB `args`), `notes`,
-`edges`, and the `active_notes` view (hides tombstoned and superseded notes).
-Writes are refused; this path is always read-only.
+Schema (all timestamps are Unix epoch milliseconds UTC integers; JSONB columns
+`args` and `meta` support `args ->> '$.key'` or `json(col)`):
+
+- `sessions(id, parent_session_id, root_session_id, parent_tool_call_id, agent_name, harness, native_id, repo_slug, project_path, git_branch, author_id, machine_id, started_at, meta)`
+- `messages(id, session_id, parent_id, role, content, author_id, machine_id, timestamp, meta)`
+- `tool_calls(id, session_id, message_id, name, args, output, is_error, author_id, machine_id, timestamp)`
+- `notes(id, content, scope, repo_slug, source_msg_id, supersedes_id, is_tombstone, author_id, machine_id, created_at)`
+- `active_notes` (view with same columns as `notes`, hiding tombstoned and superseded notes)
+- `edges(id, src_id, rel, dst_id, scope, author_id, machine_id, created_at)`
+
+Use `--no-truncate` (CLI) or `"no_truncate": true` / `"format": "json" | "tsv"`
+(MCP `tape_sql`) when full cell values are needed. Writes are refused; this
+path is always read-only.
 
 ### CI code review
 

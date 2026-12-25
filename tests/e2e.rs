@@ -407,11 +407,30 @@ fn ingest_search_get_and_read_only_sql() {
     assert!(text.contains("how do we deploy the wrangler"), "{text}");
     assert!(text.contains("got it, thanks"), "{text}");
 
-    // Read-only SQL works.
+    // Read-only SQL works with --no-sync both before and after the subcommand.
     let rows = machine.sql("SELECT role, count(*) AS n FROM messages GROUP BY role ORDER BY role");
     assert_eq!(rows.as_array().unwrap().len(), 2);
     let table = machine.ok(&["--no-sync", "sql", "SELECT count(*) AS n FROM messages"]);
     assert!(table.contains('n') && table.contains('3'), "{table}");
+    let table_after = machine.ok(&["sql", "--no-sync", "SELECT count(*) AS n FROM messages"]);
+    assert!(table_after.contains('n') && table_after.contains('3'), "{table_after}");
+
+    // --no-truncate preserves full SQL values (e.g. sqlite_master.sql).
+    let truncated_schema = machine.ok(&[
+        "--no-sync",
+        "sql",
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sessions'",
+    ]);
+    assert!(truncated_schema.contains("..."), "{truncated_schema}");
+    let full_schema = machine.ok(&[
+        "--no-sync",
+        "sql",
+        "--no-truncate",
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sessions'",
+    ]);
+    assert!(!full_schema.contains("..."), "{full_schema}");
+    assert!(full_schema.contains("started_at"), "{full_schema}");
+    assert!(full_schema.contains("machine_id"), "{full_schema}");
 
     // Writes are refused.
     let stderr = machine.fail(&["--no-sync", "sql", "DELETE FROM notes"]);

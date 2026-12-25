@@ -605,6 +605,8 @@ fn tool_notes(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result
 fn tool_sql(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result<String> {
     let sql = args.required_str("sql")?;
     let no_sync = args.bool_or("no_sync", default_no_sync)?;
+    let no_truncate = args.bool_or("no_truncate", false)?;
+    let output_format = args.optional_str("format")?;
 
     // Open read-write first so a fresh machine gets the schema and the ingest
     // cursor tables, then drop the handle: `run_readonly_sql` opens its own
@@ -616,7 +618,12 @@ fn tool_sql(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result<S
     drop(db);
 
     let (columns, rows) = Db::run_readonly_sql(&config.db_path, &sql)?;
-    Ok(format::render_sql_table(&columns, &rows))
+    match output_format.as_deref().unwrap_or("table") {
+        "table" => Ok(format::render_sql_table_full(&columns, &rows, no_truncate)),
+        "json" => format::render_sql_json(&columns, &rows),
+        "tsv" => Ok(format::render_sql_tsv(&columns, &rows)),
+        other => bail!("invalid format '{other}': expected 'table', 'json', or 'tsv'"),
+    }
 }
 
 fn tool_sync(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result<String> {
@@ -1001,7 +1008,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "tape_sql",
-            "description": "Run one strictly read-only SQL query. Tables: sessions, messages, tool_calls, notes, edges, active_notes. Tool arguments are JSONB: tool_calls.args ->> '$.path'.",
+            "description": "Run one strictly read-only SQL query. Timestamps are Unix epoch milliseconds (UTC integers). JSONB columns (args, meta) use `args ->> '$.key'` or `json(col)`. Tables/views: sessions(id, parent_session_id, root_session_id, parent_tool_call_id, agent_name, harness, native_id, repo_slug, project_path, git_branch, author_id, machine_id, started_at, meta); messages(id, session_id, parent_id, role, content, author_id, machine_id, timestamp, meta); tool_calls(id, session_id, message_id, name, args, output, is_error, author_id, machine_id, timestamp); notes(id, content, scope, repo_slug, source_msg_id, supersedes_id, is_tombstone, author_id, machine_id, created_at); active_notes(view with same columns as notes, hiding tombstoned/superseded); edges(id, src_id, rel, dst_id, scope, author_id, machine_id, created_at).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1012,6 +1019,15 @@ fn tool_definitions() -> Value {
                     "no_sync": {
                         "type": "boolean",
                         "description": "Skip the automatic local transcript ingest."
+                    },
+                    "no_truncate": {
+                        "type": "boolean",
+                        "description": "Do not truncate or collapse cell values in table output (default false)."
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["table", "json", "tsv"],
+                        "description": "Output format: 'table' (default), 'json', or 'tsv'."
                     }
                 },
                 "required": ["sql"]
@@ -1519,8 +1535,16 @@ with `tape --no-sync mcp` or the call passes `"no_sync": true`. Use
 
 ## Read-only SQL schema
 
-Tables/views for `tape_sql`: `sessions`, `messages`, `tool_calls` (JSONB `args`),
-`notes`, `edges`, and `active_notes`. Writes are refused.
+All timestamps (`started_at`, `timestamp`, `created_at`) are Unix epoch
+milliseconds (UTC integers). JSONB columns (`args`, `meta`) use
+`args ->> '$.key'` or `json(col)`. Writes are refused.
+
+- `sessions(id, parent_session_id, root_session_id, parent_tool_call_id, agent_name, harness, native_id, repo_slug, project_path, git_branch, author_id, machine_id, started_at, meta)`
+- `messages(id, session_id, parent_id, role, content, author_id, machine_id, timestamp, meta)`
+- `tool_calls(id, session_id, message_id, name, args, output, is_error, author_id, machine_id, timestamp)`
+- `notes(id, content, scope, repo_slug, source_msg_id, supersedes_id, is_tombstone, author_id, machine_id, created_at)`
+- `active_notes` (view with same columns as `notes`, hiding tombstoned/superseded)
+- `edges(id, src_id, rel, dst_id, scope, author_id, machine_id, created_at)`
 "#;
 
 fn resource_definitions() -> Value {
@@ -2277,6 +2301,104 @@ mod tests {
         assert!(edges
             .iter()
             .any(|edge| edge.rel == REL_LINKED_COMMIT && edge.dst_id == "abc123def"));
+    }
+
+    #[test]
+    fn tape_sql_exposes_schema_and_supports_no_truncate_and_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let db = Db::open(&config.db_path).unwrap();
+        let long_content = "x".repeat(120);
+        db.insert_note(&NoteRow {
+            id: "n-long".to_string(),
+            content: long_content.clone(),
+            scope: "personal".to_string(),
+            repo_slug: Some(REPO.to_string()),
+            source_msg_id: None,
+            supersedes_id: None,
+            is_tombstone: false,
+            author_id: "alice".to_string(),
+            machine_id: "m1".to_string(),
+            created_at: 1_700_000_000_000,
+        })
+        .unwrap();
+        drop(db);
+
+        let tools = tool_definitions();
+        let sql_tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "tape_sql")
+            .unwrap();
+        let desc = sql_tool["description"].as_str().unwrap();
+        for expected in [
+            "sessions(",
+            "messages(",
+            "tool_calls(",
+            "notes(",
+            "active_notes(",
+            "edges(",
+            "author_id",
+            "machine_id",
+            "repo_slug",
+            "started_at",
+            "timestamp",
+            "created_at",
+            "args ->> '$.key'",
+            "milliseconds",
+        ] {
+            assert!(desc.contains(expected), "missing {expected:?} in: {desc}");
+        }
+
+        let responses = run_session(
+            &config,
+            &[
+                tool_call(
+                    1,
+                    "tape_sql",
+                    json!({ "sql": "SELECT content FROM notes WHERE id = 'n-long'" }),
+                ),
+                tool_call(
+                    2,
+                    "tape_sql",
+                    json!({ "sql": "SELECT content FROM notes WHERE id = 'n-long'", "no_truncate": true }),
+                ),
+                tool_call(
+                    3,
+                    "tape_sql",
+                    json!({ "sql": "SELECT id, content FROM notes WHERE id = 'n-long'", "format": "json" }),
+                ),
+                tool_call(
+                    4,
+                    "tape_sql",
+                    json!({ "sql": "SELECT id, content FROM notes WHERE id = 'n-long'", "format": "tsv" }),
+                ),
+                tool_call(
+                    5,
+                    "tape_sql",
+                    json!({ "sql": "SELECT 1", "format": "xml" }),
+                ),
+            ],
+        );
+
+        let truncated = tool_text(&responses[0]);
+        assert!(truncated.contains("..."), "{truncated}");
+        assert!(!truncated.contains(&long_content), "{truncated}");
+
+        let full = tool_text(&responses[1]);
+        assert!(!full.contains("..."), "{full}");
+        assert!(full.contains(&long_content), "{full}");
+
+        let json_out: Value = serde_json::from_str(&tool_text(&responses[2])).unwrap();
+        assert_eq!(json_out[0]["id"], json!("n-long"));
+        assert_eq!(json_out[0]["content"], json!(long_content));
+
+        let tsv = tool_text(&responses[3]);
+        assert_eq!(tsv, format!("id\tcontent\nn-long\t{long_content}"));
+
+        assert!(tool_is_error(&responses[4]));
+        assert!(tool_text(&responses[4]).contains("invalid format"));
     }
 
     #[test]

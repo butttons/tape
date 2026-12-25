@@ -141,16 +141,43 @@ pub fn render_sessions(sessions: &[SessionRow]) -> String {
 
 /// Render arbitrary rows (used by `tape list`, `tape sql`, ...).
 pub fn render_table(headers: &[String], rows: &[Vec<String>]) -> String {
+    render_table_with_options(headers, rows, false)
+}
+
+/// Render arbitrary rows, optionally keeping full cell text without collapsing
+/// whitespace or truncating at 60 characters.
+pub fn render_table_with_options(
+    headers: &[String],
+    rows: &[Vec<String>],
+    no_truncate: bool,
+) -> String {
     if headers.is_empty() {
         return String::new();
     }
     let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
     let mut body: Vec<Vec<String>> = Vec::with_capacity(rows.len());
     for row in rows {
-        let cells: Vec<String> = row.iter().map(|cell| one_line(cell, 60)).collect();
+        let cells: Vec<String> = row
+            .iter()
+            .map(|cell| {
+                if no_truncate {
+                    cell.clone()
+                } else {
+                    one_line(cell, 60)
+                }
+            })
+            .collect();
         for (idx, cell) in cells.iter().enumerate() {
             if idx < widths.len() {
-                widths[idx] = widths[idx].max(cell.chars().count());
+                let cell_width = if no_truncate {
+                    cell.lines()
+                        .map(|line| line.chars().count())
+                        .max()
+                        .unwrap_or(0)
+                } else {
+                    cell.chars().count()
+                };
+                widths[idx] = widths[idx].max(cell_width);
             }
         }
         body.push(cells);
@@ -160,19 +187,77 @@ pub fn render_table(headers: &[String], rows: &[Vec<String>]) -> String {
     out.push_str(&render_cells(headers, &widths));
     out.push('\n');
     for row in &body {
-        out.push_str(&render_cells(row, &widths));
-        out.push('\n');
+        if no_truncate && row.iter().any(|cell| cell.contains('\n')) {
+            let split: Vec<Vec<&str>> = row.iter().map(|cell| cell.split('\n').collect()).collect();
+            let height = split.iter().map(Vec::len).max().unwrap_or(1);
+            for line_idx in 0..height {
+                let visual: Vec<String> = split
+                    .iter()
+                    .map(|lines| lines.get(line_idx).copied().unwrap_or("").to_string())
+                    .collect();
+                out.push_str(&render_cells(&visual, &widths));
+                out.push('\n');
+            }
+        } else {
+            out.push_str(&render_cells(row, &widths));
+            out.push('\n');
+        }
     }
     out.trim_end().to_string()
 }
 
 /// Render a `tape sql` result table (JSON values converted for display).
 pub fn render_sql_table(headers: &[String], rows: &[Vec<Value>]) -> String {
+    render_sql_table_full(headers, rows, false)
+}
+
+/// Render a `tape sql` result table, optionally disabling truncation.
+pub fn render_sql_table_full(headers: &[String], rows: &[Vec<Value>], no_truncate: bool) -> String {
     let rows: Vec<Vec<String>> = rows
         .iter()
         .map(|row| row.iter().map(display_value).collect())
         .collect();
-    render_table(headers, &rows)
+    render_table_with_options(headers, &rows, no_truncate)
+}
+
+/// Render a `tape sql` result as tab-separated values with a header line.
+pub fn render_sql_tsv(headers: &[String], rows: &[Vec<Value>]) -> String {
+    if headers.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::with_capacity(rows.len() + 1);
+    lines.push(headers.join("\t"));
+    for row in rows {
+        let cells: Vec<String> = row
+            .iter()
+            .map(|value| {
+                display_value(value)
+                    .replace('\t', "\\t")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r")
+            })
+            .collect();
+        lines.push(cells.join("\t"));
+    }
+    lines.join("\n")
+}
+
+/// Render a `tape sql` result as a pretty JSON array of row objects.
+pub fn render_sql_json(headers: &[String], rows: &[Vec<Value>]) -> Result<String> {
+    let objects: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            let mut object = serde_json::Map::new();
+            for (idx, column) in headers.iter().enumerate() {
+                object.insert(
+                    column.clone(),
+                    row.get(idx).cloned().unwrap_or(Value::Null),
+                );
+            }
+            Value::Object(object)
+        })
+        .collect();
+    to_json(&objects)
 }
 
 fn display_value(value: &Value) -> String {
@@ -464,6 +549,34 @@ mod tests {
         let rendered = render_sql_table(&headers, &rows);
         assert!(rendered.contains("NULL"));
         assert!(rendered.contains('1'));
+    }
+
+    #[test]
+    fn sql_table_respects_no_truncate_and_formats() {
+        let long_sql = "CREATE TABLE example (\n    id TEXT PRIMARY KEY,\n    description TEXT NOT NULL DEFAULT 'abcdefghijklmnopqrstuvwxyz0123456789'\n)";
+        let headers = vec!["name".to_string(), "sql".to_string()];
+        let rows = vec![vec![Value::from("example"), Value::from(long_sql)]];
+
+        let truncated = render_sql_table_full(&headers, &rows, false);
+        assert!(truncated.contains("..."), "expected truncation: {truncated}");
+        assert!(!truncated.contains("0123456789"), "{truncated}");
+
+        let full = render_sql_table_full(&headers, &rows, true);
+        assert!(!full.contains("..."), "unexpected truncation: {full}");
+        assert!(full.contains("0123456789"), "{full}");
+        assert!(full.lines().count() >= 4, "expected multiline cell: {full}");
+
+        let tsv = render_sql_tsv(&headers, &rows);
+        let tsv_lines: Vec<&str> = tsv.lines().collect();
+        assert_eq!(tsv_lines.len(), 2);
+        assert_eq!(tsv_lines[0], "name\tsql");
+        assert!(tsv_lines[1].starts_with("example\tCREATE TABLE example (\\n"));
+        assert!(tsv_lines[1].contains("0123456789"));
+
+        let json_out = render_sql_json(&headers, &rows).unwrap();
+        let parsed: Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed[0]["name"], Value::from("example"));
+        assert_eq!(parsed[0]["sql"], Value::from(long_sql));
     }
 
     fn hit(kind: &str, id: &str, root: Option<&str>) -> SearchHit {

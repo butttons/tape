@@ -275,12 +275,30 @@ impl Db {
     ///
     /// The query is sanitised: punctuation is stripped and each term becomes a
     /// quoted FTS5 token (the final term is a prefix query). Uppercase `AND`,
-    /// `OR` and `NOT` are preserved as operators. Results are ranked with
-    /// `bm25()` and truncated to `limit` (default 20).
+    /// `OR` and `NOT` are preserved as operators; if SQLite FTS5 still rejects
+    /// the query as a syntax error, it automatically falls back to a quoted
+    /// token query without boolean operators. Results are ranked with `bm25()`
+    /// and truncated to `limit` (default 20).
     pub fn search(&self, filter: &SearchFilter) -> Result<Vec<SearchHit>> {
         let Some(query) = sanitize_fts_query(&filter.query) else {
             return Ok(Vec::new());
         };
+        match self.run_search_query(&query, filter) {
+            Ok(hits) => Ok(hits),
+            Err(err) if is_fts_syntax_error(&err) => {
+                let Some(fallback) = sanitize_fts_query_plain(&filter.query) else {
+                    return Ok(Vec::new());
+                };
+                if fallback == query {
+                    return Err(err);
+                }
+                self.run_search_query(&fallback, filter)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn run_search_query(&self, query: &str, filter: &SearchFilter) -> Result<Vec<SearchHit>> {
         let limit = filter.limit.unwrap_or(20) as i64;
         let repo = filter.repo.as_deref();
         let author = filter.author.as_deref();
@@ -1286,6 +1304,56 @@ fn is_operator(token: Option<&str>) -> bool {
     matches!(token, Some("AND") | Some("OR") | Some("NOT"))
 }
 
+/// Turn arbitrary user input into a guaranteed-valid FTS5 MATCH expression by
+/// quoting every alphanumeric/underscore token without preserving boolean
+/// operators. Used as an automatic fallback when FTS5 rejects a query.
+pub fn sanitize_fts_query_plain(raw: &str) -> Option<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    for word in raw.split_whitespace() {
+        let mut current = String::new();
+        for ch in word.chars() {
+            if ch.is_alphanumeric() || ch == '_' {
+                current.push(ch);
+            } else if !current.is_empty() {
+                if current.chars().any(|c| c.is_alphanumeric()) {
+                    tokens.push(std::mem::take(&mut current));
+                } else {
+                    current.clear();
+                }
+            }
+        }
+        if !current.is_empty() && current.chars().any(|c| c.is_alphanumeric()) {
+            tokens.push(current);
+        }
+    }
+
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let last = tokens.len() - 1;
+    let parts: Vec<String> = tokens
+        .iter()
+        .enumerate()
+        .map(|(idx, token)| {
+            if idx == last {
+                format!("\"{token}\"*")
+            } else {
+                format!("\"{token}\"")
+            }
+        })
+        .collect();
+    Some(parts.join(" "))
+}
+
+fn is_fts_syntax_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("fts5")
+        || msg.contains("syntax error")
+        || msg.contains("unterminated string")
+        || msg.contains("no such column")
+}
+
 fn json_param(value: &Option<Value>) -> Option<String> {
     value.as_ref().map(|v| v.to_string())
 }
@@ -1678,6 +1746,59 @@ mod tests {
             })
             .unwrap();
         assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn search_falls_back_on_fts5_syntax_errors_and_preserves_valid_or() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_session(&session("s1", 100)).unwrap();
+        db.insert_message(&message(
+            "m1",
+            "s1",
+            "user",
+            "ENOENT: /foo/bar-baz (exit 1) alpha beta",
+        ))
+        .unwrap();
+        db.insert_message(&message("m2", "s1", "assistant", "gamma delta"))
+            .unwrap();
+
+        // Raw punctuation / error strings never fail.
+        let hits = db
+            .search(&SearchFilter {
+                query: "ENOENT: /foo/bar-baz (exit 1)".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "m1");
+
+        // Malformed operator sequences trigger fallback instead of FTS5 error.
+        for bad_query in [
+            "alpha OR OR beta",
+            "alpha OR NOT beta",
+            "alpha AND AND beta",
+            "alpha NOT AND beta",
+            "\"unbalanced (quote: /a-b",
+        ] {
+            let res = db.search(&SearchFilter {
+                query: bad_query.to_string(),
+                ..Default::default()
+            });
+            assert!(
+                res.is_ok(),
+                "expected fallback for {bad_query:?}, got {:?}",
+                res.err()
+            );
+        }
+
+        // Valid boolean OR still matches both messages.
+        let or_hits = db
+            .search(&SearchFilter {
+                query: "alpha OR gamma".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(or_hits.len(), 2);
     }
 
     #[test]
