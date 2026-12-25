@@ -2544,6 +2544,7 @@ mod tests {
             machine_id: "m1".to_string(),
             started_at: 1_700_000_000_000,
             meta: None,
+            first_user_preview: None,
         })
         .unwrap();
         db.insert_message(&crate::db::MessageRow {

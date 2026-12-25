@@ -318,7 +318,6 @@ impl Default for SearchFilter {
         }
     }
 }
-}
 
 /// Bundle returned by [`Db::get_session_with_data`]:
 /// `(session, messages, tool_calls, edges)`.

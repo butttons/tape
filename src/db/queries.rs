@@ -3312,6 +3312,7 @@ mod tests {
                 machine_id: "m1".to_string(),
                 started_at,
                 meta: None,
+                first_user_preview: None,
             })
             .unwrap();
         };
@@ -3426,6 +3427,7 @@ mod tests {
                 machine_id: "m1".to_string(),
                 started_at: ts,
                 meta: None,
+                first_user_preview: None,
             })
             .unwrap();
             db.insert_edge(&EdgeRow {
@@ -3484,6 +3486,7 @@ mod tests {
                 machine_id: "m1".to_string(),
                 started_at: ts,
                 meta: None,
+                first_user_preview: None,
             })
             .unwrap();
         };
