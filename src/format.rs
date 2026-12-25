@@ -249,10 +249,7 @@ pub fn render_sql_json(headers: &[String], rows: &[Vec<Value>]) -> Result<String
         .map(|row| {
             let mut object = serde_json::Map::new();
             for (idx, column) in headers.iter().enumerate() {
-                object.insert(
-                    column.clone(),
-                    row.get(idx).cloned().unwrap_or(Value::Null),
-                );
+                object.insert(column.clone(), row.get(idx).cloned().unwrap_or(Value::Null));
             }
             Value::Object(object)
         })
@@ -558,7 +555,10 @@ mod tests {
         let rows = vec![vec![Value::from("example"), Value::from(long_sql)]];
 
         let truncated = render_sql_table_full(&headers, &rows, false);
-        assert!(truncated.contains("..."), "expected truncation: {truncated}");
+        assert!(
+            truncated.contains("..."),
+            "expected truncation: {truncated}"
+        );
         assert!(!truncated.contains("0123456789"), "{truncated}");
 
         let full = render_sql_table_full(&headers, &rows, true);

@@ -200,6 +200,16 @@ pub enum Command {
         /// Only emit matching active pinned rules (skip sessions/queries).
         #[arg(long)]
         rules_only: bool,
+        /// Only emit glob- or tool-scoped rules that actively matched `--files`/`--tools`.
+        #[arg(long)]
+        scoped_only: bool,
+        /// Just-in-time `PreToolUse` hook mode: implies `--rules-only` + `--scoped-only`,
+        /// reads hook JSON from stdin non-blockingly, and dedupes emitted rules per session.
+        #[arg(long)]
+        pre_tool_use: bool,
+        /// Session id used to dedupe emitted rules (each rule fires at most once per session).
+        #[arg(long, value_name = "ID")]
+        dedupe_session: Option<String>,
         /// Fast, fail-safe session-start hook output format.
         #[arg(long, value_enum, value_name = "FORMAT")]
         hook: Option<context::HookFormat>,
@@ -582,7 +592,10 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
             if json {
                 println!("{}", format::render_sql_json(&columns, &rows)?);
             } else {
-                println!("{}", format::render_sql_table_full(&columns, &rows, *no_truncate));
+                println!(
+                    "{}",
+                    format::render_sql_table_full(&columns, &rows, *no_truncate)
+                );
             }
         }
 
@@ -596,8 +609,41 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
             limit,
             include_tools,
             rules_only,
+            scoped_only,
+            pre_tool_use,
+            dedupe_session,
             hook,
         } => {
+            let stdin_hook = if *pre_tool_use {
+                context::read_pre_tool_use_from_stdin()
+            } else {
+                None
+            };
+            let mut merged_files = files.clone();
+            let mut merged_tools = tools.clone();
+            let mut hook_cwd = cwd.clone();
+            let mut effective_dedupe_session = dedupe_session.clone();
+            if let Some(payload) = stdin_hook {
+                if hook_cwd.is_none() {
+                    hook_cwd = payload.cwd;
+                }
+                for f in payload.files {
+                    if !merged_files.contains(&f) {
+                        merged_files.push(f);
+                    }
+                }
+                for t in payload.tools {
+                    if !merged_tools.contains(&t) {
+                        merged_tools.push(t);
+                    }
+                }
+                if effective_dedupe_session.is_none() {
+                    effective_dedupe_session = payload.session_id;
+                }
+            }
+            let effective_rules_only = *rules_only || *pre_tool_use;
+            let effective_scoped_only = *scoped_only || *pre_tool_use;
+
             if let Some(hook_format) = hook {
                 let empty = context::format_hook_output(&[], *hook_format, *limit);
                 if !config.db_path.exists() {
@@ -612,10 +658,9 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
                     }
                     return Ok(());
                 };
-                let cwd = cwd
-                    .clone()
+                let resolved_cwd = hook_cwd
                     .or_else(|| {
-                        if repo.is_none() {
+                        if !*pre_tool_use && repo.is_none() {
                             context::read_hook_cwd_from_stdin()
                         } else {
                             None
@@ -630,10 +675,11 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
                         query: None,
                         limit: *limit,
                         include_tools: false,
-                        cwd,
-                        files: files.clone(),
-                        tools: tools.clone(),
+                        cwd: resolved_cwd,
+                        files: merged_files,
+                        tools: merged_tools,
                         rules_only: true,
+                        scoped_only: effective_scoped_only,
                     },
                 ) else {
                     if !empty.is_empty() {
@@ -641,7 +687,12 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
                     }
                     return Ok(());
                 };
-                let out = context::format_hook_output(&report.rules, *hook_format, *limit);
+                let rules = if *pre_tool_use || effective_dedupe_session.is_some() {
+                    context::filter_unseen_rules(report.rules, effective_dedupe_session.as_deref())
+                } else {
+                    report.rules
+                };
+                let out = context::format_hook_output(&rules, *hook_format, *limit);
                 if !out.is_empty() {
                     println!("{out}");
                 }
@@ -649,8 +700,8 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
             }
 
             let db = open_db(config, no_sync)?;
-            let cwd = cwd.clone().or_else(|| std::env::current_dir().ok());
-            let report = context::resolve_context(
+            let resolved_cwd = hook_cwd.or_else(|| std::env::current_dir().ok());
+            let mut report = context::resolve_context(
                 &db,
                 &ContextOptions {
                     repo: repo.clone(),
@@ -658,27 +709,35 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
                     query: query.clone(),
                     limit: *limit,
                     include_tools: *include_tools,
-                    cwd,
-                    files: files.clone(),
-                    tools: tools.clone(),
-                    rules_only: *rules_only,
+                    cwd: resolved_cwd,
+                    files: merged_files,
+                    tools: merged_tools,
+                    rules_only: effective_rules_only,
+                    scoped_only: effective_scoped_only,
                 },
             )?;
+            if *pre_tool_use || effective_dedupe_session.is_some() {
+                report.rules =
+                    context::filter_unseen_rules(report.rules, effective_dedupe_session.as_deref());
+                if report.rules.is_empty() && effective_rules_only {
+                    report.text.clear();
+                } else if effective_rules_only {
+                    let mut text = String::from("## rules (active notes)\n");
+                    text.push_str(&format::render_context_rules(&report));
+                    report.text = text.trim_end().to_string();
+                }
+            }
             if json {
                 println!("{}", format::to_json(&report)?);
-            } else {
+            } else if !report.text.is_empty() {
                 println!("{}", report.text);
             }
         }
 
         Command::Status { repo, remote } => {
             let db = Db::open(&config.db_path)?;
-            let report = sync::status::collect_status(
-                &db,
-                config,
-                repo.as_deref(),
-                remote.as_deref(),
-            )?;
+            let report =
+                sync::status::collect_status(&db, config, repo.as_deref(), remote.as_deref())?;
             if json {
                 println!("{}", format::to_json(&report)?);
             } else {
@@ -899,8 +958,8 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
 /// Open the database and, unless `--no-sync` was passed, run the automatic
 /// local incremental ingest first.
 pub(crate) fn open_db(config: &Config, no_sync: bool) -> Result<Db> {
-    let db = Db::open(&config.db_path)?
-        .with_max_tool_output_bytes(config.ingest.max_tool_output_bytes);
+    let db =
+        Db::open(&config.db_path)?.with_max_tool_output_bytes(config.ingest.max_tool_output_bytes);
     if !no_sync {
         adapters::sync_local_all(&db, config)?;
     }
@@ -1652,6 +1711,9 @@ mod tests {
                 limit: 10,
                 include_tools: false,
                 rules_only: false,
+                scoped_only: false,
+                pre_tool_use: false,
+                dedupe_session: None,
                 hook: None,
             },
         )
@@ -2023,6 +2085,9 @@ mod tests {
                 limit,
                 include_tools,
                 rules_only,
+                scoped_only,
+                pre_tool_use,
+                dedupe_session,
                 hook,
             } => {
                 assert_eq!(cwd.as_deref(), Some(Path::new("/tmp/x")));
@@ -2034,6 +2099,9 @@ mod tests {
                 assert_eq!(limit, 5);
                 assert!(include_tools);
                 assert!(!rules_only);
+                assert!(!scoped_only);
+                assert!(!pre_tool_use);
+                assert!(dedupe_session.is_none());
                 assert!(hook.is_none());
             }
             other => panic!("unexpected command: {other:?}"),
@@ -2044,6 +2112,33 @@ mod tests {
             Command::Context { files, tools, .. } => {
                 assert!(files.is_empty());
                 assert!(tools.is_empty());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "tape",
+            "context",
+            "--scoped-only",
+            "--pre-tool-use",
+            "--dedupe-session",
+            "s-jit",
+            "--hook",
+            "plain",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Context {
+                scoped_only,
+                pre_tool_use,
+                dedupe_session,
+                hook,
+                ..
+            } => {
+                assert!(scoped_only);
+                assert!(pre_tool_use);
+                assert_eq!(dedupe_session.as_deref(), Some("s-jit"));
+                assert_eq!(hook, Some(context::HookFormat::Plain));
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -2099,8 +2194,7 @@ mod tests {
         }
 
         let cli =
-            Cli::try_parse_from(["tape", "--no-sync", "sql", "--no-truncate", "select 1"])
-                .unwrap();
+            Cli::try_parse_from(["tape", "--no-sync", "sql", "--no-truncate", "select 1"]).unwrap();
         assert!(cli.no_sync);
         match cli.command {
             Command::Sql { sql, no_truncate } => {

@@ -2471,10 +2471,7 @@ mod tests {
             Cow::Borrowed(_)
         ));
         let huge = "x".repeat(100_000);
-        assert!(matches!(
-            truncate_tool_output(&huge, 0),
-            Cow::Borrowed(_)
-        ));
+        assert!(matches!(truncate_tool_output(&huge, 0), Cow::Borrowed(_)));
     }
 
     #[test]
@@ -2505,7 +2502,10 @@ mod tests {
         let capped = truncate_tool_output(&emojis, 512);
         assert!(capped.len() <= 512);
         assert!(capped.contains("[... truncated "));
-        assert!(matches!(truncate_tool_output(&capped, 512), Cow::Borrowed(_)));
+        assert!(matches!(
+            truncate_tool_output(&capped, 512),
+            Cow::Borrowed(_)
+        ));
 
         let cjk = "日本語テスト文字列".repeat(300);
         let capped_cjk = truncate_tool_output(&cjk, 1024);
@@ -2523,7 +2523,9 @@ mod tests {
 
     #[test]
     fn insert_and_update_tool_call_cap_output() {
-        let db = Db::open_in_memory().unwrap().with_max_tool_output_bytes(256);
+        let db = Db::open_in_memory()
+            .unwrap()
+            .with_max_tool_output_bytes(256);
         db.insert_session(&session("s1", 100)).unwrap();
         db.insert_message(&message("m1", "s1", "assistant", "running"))
             .unwrap();
@@ -2559,7 +2561,13 @@ mod tests {
         tc2.output = Some(big.clone());
         db_unlim.insert_tool_call(&tc2).unwrap();
         assert_eq!(
-            db_unlim.get_tool_call("t2").unwrap().unwrap().output.unwrap().len(),
+            db_unlim
+                .get_tool_call("t2")
+                .unwrap()
+                .unwrap()
+                .output
+                .unwrap()
+                .len(),
             big.len()
         );
     }
@@ -2571,7 +2579,8 @@ mod tests {
         let day_ms = 86_400_000i64;
         let cutoff = now - 30 * day_ms;
 
-        db.insert_session(&session("s1", now - 60 * day_ms)).unwrap();
+        db.insert_session(&session("s1", now - 60 * day_ms))
+            .unwrap();
         db.insert_message(&message("m1", "s1", "assistant", "kept message"))
             .unwrap();
         db.insert_note(&note("n1", "kept note")).unwrap();
@@ -2627,13 +2636,15 @@ mod tests {
             .output
             .unwrap()
             .contains("OLDUNIQUEWORD"));
-        assert!(db
-            .get_tool_call("t-new-big")
-            .unwrap()
-            .unwrap()
-            .output
-            .unwrap()
-            .len() > 10_000);
+        assert!(
+            db.get_tool_call("t-new-big")
+                .unwrap()
+                .unwrap()
+                .output
+                .unwrap()
+                .len()
+                > 10_000
+        );
 
         // Real prune.
         let real = db
@@ -2658,7 +2669,11 @@ mod tests {
 
         // Old small preserved verbatim.
         assert_eq!(
-            db.get_tool_call("t-old-small").unwrap().unwrap().output.as_deref(),
+            db.get_tool_call("t-old-small")
+                .unwrap()
+                .unwrap()
+                .output
+                .as_deref(),
             Some("short old error")
         );
 

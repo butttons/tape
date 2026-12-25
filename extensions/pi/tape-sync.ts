@@ -45,13 +45,36 @@ function readPinnedRules(cwd?: string): string {
   }
 }
 
+function readScopedRules(cwd?: string, toolName?: string, filePath?: string): string[] {
+  try {
+    const args = ["context", "--scoped-only", "--hook", "plain", "--no-sync"];
+    if (cwd) args.push("--cwd", cwd);
+    if (filePath) args.push("--files", filePath);
+    if (toolName) args.push("--tools", toolName.toLowerCase());
+    const out = execFileSync(resolveTapeBin(), args, {
+      encoding: "utf8",
+      timeout: 1000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (!out) return [];
+    return out
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith("- "));
+  } catch {
+    return [];
+  }
+}
+
 export default function (pi) {
   let injected = false;
   let rules = "";
+  let seenJitRules = new Set<string>();
 
   pi.on("session_start", () => {
     injected = false;
     rules = "";
+    seenJitRules = new Set<string>();
   });
 
   pi.on("before_agent_start", (event, ctx) => {
@@ -63,6 +86,38 @@ export default function (pi) {
     return {
       systemPrompt: `${event.systemPrompt}\n\n${rules}`,
     };
+  });
+
+  pi.on("tool_call", (event, ctx) => {
+    try {
+      const toolName =
+        typeof event?.toolName === "string" ? event.toolName.trim() : "";
+      const input = event?.input ?? {};
+      const filePath =
+        input.file_path ?? input.path ?? input.Path ?? input.TargetFile ?? "";
+      if (!toolName && !filePath) return;
+
+      const lines = readScopedRules(
+        ctx?.cwd,
+        toolName || undefined,
+        typeof filePath === "string" && filePath ? filePath : undefined,
+      );
+      const fresh = lines.filter((line) => !seenJitRules.has(line));
+      if (fresh.length === 0) return;
+
+      for (const line of fresh) seenJitRules.add(line);
+      const msg = `Pinned rules (tape):\n${fresh.join("\n")}`;
+      if (typeof pi.sendMessage === "function") {
+        pi.sendMessage(
+          { customType: "tape-jit-rules", content: msg, display: true },
+          { triggerTurn: false },
+        );
+      } else if (typeof ctx?.ui?.notify === "function") {
+        ctx.ui.notify(msg, "info");
+      }
+    } catch {
+      // Best-effort JIT rule injection; bounded to a 1s timeout and never fails the tool.
+    }
   });
 
   pi.on("session_shutdown", () => {

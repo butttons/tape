@@ -413,7 +413,10 @@ fn ingest_search_get_and_read_only_sql() {
     let table = machine.ok(&["--no-sync", "sql", "SELECT count(*) AS n FROM messages"]);
     assert!(table.contains('n') && table.contains('3'), "{table}");
     let table_after = machine.ok(&["sql", "--no-sync", "SELECT count(*) AS n FROM messages"]);
-    assert!(table_after.contains('n') && table_after.contains('3'), "{table_after}");
+    assert!(
+        table_after.contains('n') && table_after.contains('3'),
+        "{table_after}"
+    );
 
     // --no-truncate preserves full SQL values (e.g. sqlite_master.sql).
     let truncated_schema = machine.ok(&[
@@ -1004,4 +1007,94 @@ fn mcp_stdio_round_trip() {
     let rejected = &responses[&7];
     assert_eq!(rejected["result"]["isError"], json!(true));
     assert!(tool_text(rejected).contains("read-only"));
+}
+
+#[test]
+fn pre_tool_use_cli_filters_scoped_rules_and_dedupes_per_session() {
+    let machine = Machine::solo("alice");
+    machine.ok(&["init"]);
+    machine.ok(&["pin", "--repo", REPO, "unscoped repo rule"]);
+    machine.ok(&[
+        "pin",
+        "--repo",
+        REPO,
+        "--glob",
+        "src/**/*.rs",
+        "rustfmt rule",
+    ]);
+    machine.ok(&["pin", "--repo", REPO, "--tool", "bash", "bash quote rule"]);
+
+    let run_hook = |args: &[&str], stdin_json: &str| -> String {
+        let mut child = machine
+            .command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(stdin_json.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let sess_plain = format!("test-jit-plain-{}", std::process::id());
+    let sess_agy = format!("test-jit-agy-{}", std::process::id());
+    let payload_plain = format!(
+        r#"{{"session_id":"{sess_plain}","tool_name":"Edit","tool_input":{{"file_path":"src/main.rs"}}}}"#
+    );
+    let payload_agy = format!(
+        r#"{{"session_id":"{sess_agy}","tool_name":"Bash","tool_input":{{"command":"ls"}}}}"#
+    );
+
+    let args_plain = [
+        "--no-sync",
+        "context",
+        "--pre-tool-use",
+        "--hook",
+        "plain",
+        "--repo",
+        REPO,
+    ];
+    let first = run_hook(&args_plain, &payload_plain);
+    assert!(first.contains("rustfmt rule"), "got: {first}");
+    assert!(!first.contains("unscoped repo rule"), "got: {first}");
+    assert!(!first.contains("bash quote rule"), "got: {first}");
+
+    let second = run_hook(&args_plain, &payload_plain);
+    assert!(second.trim().is_empty(), "expected empty, got: {second}");
+
+    let args_agy = [
+        "--no-sync",
+        "context",
+        "--pre-tool-use",
+        "--hook",
+        "antigravity",
+        "--repo",
+        REPO,
+    ];
+    let first_agy = run_hook(&args_agy, &payload_agy);
+    let parsed: Value = serde_json::from_str(&first_agy).unwrap();
+    let msg = parsed["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(msg.contains("bash quote rule"), "got: {msg}");
+    assert!(!msg.contains("unscoped repo rule"), "got: {msg}");
+
+    let second_agy = run_hook(&args_agy, &payload_agy);
+    assert_eq!(second_agy.trim(), "{}");
+
+    // Clean up temp dedupe state files created by this test.
+    let seen_dir = std::env::temp_dir().join("tape-jit-seen");
+    let _ = fs::remove_file(seen_dir.join(&sess_plain));
+    let _ = fs::remove_file(seen_dir.join(&sess_agy));
 }

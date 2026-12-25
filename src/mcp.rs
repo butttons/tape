@@ -443,6 +443,7 @@ fn tool_context(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Resu
             files: args.string_list("files")?,
             tools: args.string_list("tools")?,
             rules_only: false,
+            scoped_only: false,
         },
     )?;
 
@@ -611,8 +612,8 @@ fn tool_sql(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result<S
     // Open read-write first so a fresh machine gets the schema and the ingest
     // cursor tables, then drop the handle: `run_readonly_sql` opens its own
     // read-only connection and refuses anything SQLite reports as writable.
-    let db = Db::open(&config.db_path)?
-        .with_max_tool_output_bytes(config.ingest.max_tool_output_bytes);
+    let db =
+        Db::open(&config.db_path)?.with_max_tool_output_bytes(config.ingest.max_tool_output_bytes);
     if !no_sync {
         adapters::sync_local_all(&db, config)?;
     }
@@ -636,8 +637,8 @@ fn tool_sync(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result<
     let remote = args.optional_str("remote")?;
     let team = args.bool_or("team", false)?;
 
-    let db = Db::open(&config.db_path)?
-        .with_max_tool_output_bytes(config.ingest.max_tool_output_bytes);
+    let db =
+        Db::open(&config.db_path)?.with_max_tool_output_bytes(config.ingest.max_tool_output_bytes);
     let (do_local, do_remote) = sync_plan(
         local,
         push,
@@ -2376,11 +2377,7 @@ mod tests {
                     "tape_sql",
                     json!({ "sql": "SELECT id, content FROM notes WHERE id = 'n-long'", "format": "tsv" }),
                 ),
-                tool_call(
-                    5,
-                    "tape_sql",
-                    json!({ "sql": "SELECT 1", "format": "xml" }),
-                ),
+                tool_call(5, "tape_sql", json!({ "sql": "SELECT 1", "format": "xml" })),
             ],
         );
 

@@ -45,6 +45,10 @@ pub struct ContextOptions {
     pub tools: Vec<String>,
     /// Skip session listings / query hits and only emit matching active rules.
     pub rules_only: bool,
+    /// Only emit rules that have at least one `applies_to_glob` or
+    /// `applies_to_tool` edge AND actively matched a supplied file or tool.
+    /// Repo-wide/global unscoped rules (already injected at SessionStart) are skipped.
+    pub scoped_only: bool,
 }
 
 /// Output format for `--hook` session-start context injection.
@@ -204,7 +208,13 @@ pub fn resolve_context(db: &Db, opts: &ContextOptions) -> Result<ContextReport> 
         report.sessions = sessions;
     }
 
-    report.rules = match_rules(db, repo_slug.as_deref(), &files, &opts.tools)?;
+    report.rules = match_rules(
+        db,
+        repo_slug.as_deref(),
+        &files,
+        &opts.tools,
+        opts.scoped_only,
+    )?;
     if !report.rules.is_empty() {
         let mut block = String::from("## rules (active notes)\n");
         block.push_str(&format::render_context_rules(&report));
@@ -284,15 +294,17 @@ fn normalize_files(files: &[String], cwd: Option<&Path>) -> Vec<String> {
     out
 }
 
-/// Extract a working directory from a hook JSON payload (e.g. Claude Code's
-/// `{"cwd": "..."}` or Antigravity's `{"workspace": "..."}` /
-/// `{"workspacePaths": ["..."]}`).
-pub fn parse_hook_cwd_from_json(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+/// Fields extracted from a `PreToolUse` hook stdin JSON payload
+/// (Claude Code, Antigravity, or generic hook formats).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreToolUseInput {
+    pub cwd: Option<PathBuf>,
+    pub files: Vec<String>,
+    pub tools: Vec<String>,
+    pub session_id: Option<String>,
+}
+
+fn extract_cwd_from_value(value: &serde_json::Value) -> Option<PathBuf> {
     for key in ["cwd", "workspace", "workspace_dir"] {
         if let Some(path) = value.get(key).and_then(|v| v.as_str()) {
             let p = path.trim();
@@ -312,9 +324,102 @@ pub fn parse_hook_cwd_from_json(raw: &str) -> Option<PathBuf> {
     None
 }
 
-/// Best-effort non-blocking read of a hook `cwd` from stdin when stdin is not
-/// a TTY. Waits at most 50ms so an open idle pipe never stalls SessionStart.
-pub fn read_hook_cwd_from_stdin() -> Option<PathBuf> {
+/// Extract a working directory from a hook JSON payload (e.g. Claude Code's
+/// `{"cwd": "..."}` or Antigravity's `{"workspace": "..."}` /
+/// `{"workspacePaths": ["..."]}`).
+pub fn parse_hook_cwd_from_json(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    extract_cwd_from_value(&value)
+}
+
+/// Parse a `PreToolUse` hook JSON payload into `(cwd, files, tools, session_id)`.
+///
+/// Tolerates Claude Code (`tool_name`, `tool_input.file_path`, `cwd`, `session_id`),
+/// Antigravity (`tool_input.TargetFile`, `tool_input.Path`, `workspace`/`workspacePaths`),
+/// and generic shapes. Tool names are normalized to lowercase.
+pub fn parse_pre_tool_use_json(raw: &str) -> PreToolUseInput {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return PreToolUseInput::default();
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return PreToolUseInput::default();
+    };
+
+    let cwd = extract_cwd_from_value(&value);
+
+    let session_id = [
+        "session_id",
+        "sessionId",
+        "conversation_id",
+        "conversationId",
+    ]
+    .iter()
+    .find_map(|key| {
+        value
+            .get(*key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+
+    let mut tools = Vec::new();
+    for key in ["tool_name", "toolName", "tool"] {
+        if let Some(name) = value.get(key).and_then(|v| v.as_str()) {
+            let normalized = name.trim().to_ascii_lowercase();
+            if !normalized.is_empty() && !tools.contains(&normalized) {
+                tools.push(normalized);
+            }
+            break;
+        }
+    }
+
+    let mut files = Vec::new();
+    let push_file = |raw: &str, out: &mut Vec<String>| {
+        let p = raw.trim();
+        if !p.is_empty() && !out.iter().any(|existing| existing == p) {
+            out.push(p.to_string());
+        }
+    };
+    const FILE_KEYS: &[&str] = &[
+        "file_path",
+        "path",
+        "Path",
+        "TargetFile",
+        "target_file",
+        "notebook_path",
+    ];
+    if let Some(input) = value.get("tool_input").and_then(|v| v.as_object()) {
+        for key in FILE_KEYS {
+            if let Some(p) = input.get(*key).and_then(|v| v.as_str()) {
+                push_file(p, &mut files);
+            }
+        }
+    }
+    if let Some(arr) = value.get("files").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(p) = item.as_str() {
+                push_file(p, &mut files);
+            }
+        }
+    }
+
+    PreToolUseInput {
+        cwd,
+        files,
+        tools,
+        session_id,
+    }
+}
+
+/// Best-effort non-blocking read of raw hook stdin JSON when stdin is not a TTY.
+/// Waits at most 50ms so an open idle pipe never stalls a hook.
+fn read_hook_stdin_raw() -> Option<String> {
     use std::io::{IsTerminal, Read};
     use std::sync::mpsc;
     use std::time::Duration;
@@ -330,8 +435,101 @@ pub fn read_hook_cwd_from_stdin() -> Option<PathBuf> {
         let _ = stdin.read_to_string(&mut buf);
         let _ = tx.send(buf);
     });
-    let raw = rx.recv_timeout(Duration::from_millis(50)).ok()?;
+    rx.recv_timeout(Duration::from_millis(50)).ok()
+}
+
+/// Best-effort non-blocking read of a hook `cwd` from stdin when stdin is not
+/// a TTY. Waits at most 50ms so an open idle pipe never stalls SessionStart.
+pub fn read_hook_cwd_from_stdin() -> Option<PathBuf> {
+    let raw = read_hook_stdin_raw()?;
     parse_hook_cwd_from_json(&raw)
+}
+
+/// Best-effort non-blocking read of a `PreToolUse` hook payload from stdin.
+/// Waits at most 50ms so an open idle pipe never stalls tool execution.
+pub fn read_pre_tool_use_from_stdin() -> Option<PreToolUseInput> {
+    let raw = read_hook_stdin_raw()?;
+    Some(parse_pre_tool_use_json(&raw))
+}
+
+/// Directory storing per-session JIT-emitted rule IDs.
+pub fn jit_seen_dir() -> PathBuf {
+    std::env::temp_dir().join("tape-jit-seen")
+}
+
+/// Sanitize a session id into a safe filename key (ASCII alphanumeric, `-`, `_`).
+pub fn sanitize_session_key(session_id: &str) -> Option<String> {
+    let sanitized: String = session_id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(128)
+        .collect();
+    if sanitized.is_empty() {
+        None
+    } else {
+        Some(sanitized)
+    }
+}
+
+/// Filter out rules whose IDs have already been emitted for `session_id`,
+/// recording any newly emitted rule IDs in [`jit_seen_dir`].
+///
+/// Fail-safe: if `session_id` is absent/empty or state-file I/O fails, rules
+/// are returned unchanged rather than blocking the hook.
+pub fn filter_unseen_rules(rules: Vec<MatchedRule>, session_id: Option<&str>) -> Vec<MatchedRule> {
+    filter_unseen_rules_in_dir(rules, session_id, &jit_seen_dir())
+}
+
+/// Like [`filter_unseen_rules`], using an explicit state directory (for tests).
+pub fn filter_unseen_rules_in_dir(
+    rules: Vec<MatchedRule>,
+    session_id: Option<&str>,
+    dir: &Path,
+) -> Vec<MatchedRule> {
+    use std::collections::HashSet;
+    use std::io::Write;
+
+    if rules.is_empty() {
+        return rules;
+    }
+    let Some(key) = session_id.and_then(sanitize_session_key) else {
+        return rules;
+    };
+    let path = dir.join(key);
+    let seen: HashSet<String> = std::fs::read_to_string(&path)
+        .map(|content| {
+            content
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let unseen: Vec<MatchedRule> = rules
+        .into_iter()
+        .filter(|rule| !seen.contains(&rule.note.id))
+        .collect();
+
+    if unseen.is_empty() {
+        return unseen;
+    }
+
+    if std::fs::create_dir_all(dir).is_ok() {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            for rule in &unseen {
+                let _ = writeln!(file, "{}", rule.note.id);
+            }
+        }
+    }
+
+    unseen
 }
 
 fn match_rules(
@@ -339,6 +537,7 @@ fn match_rules(
     repo_slug: Option<&str>,
     files: &[String],
     tools: &[String],
+    scoped_only: bool,
 ) -> Result<Vec<MatchedRule>> {
     let notes = db.list_active_notes_for_context(repo_slug)?;
     let mut matched = Vec::new();
@@ -348,15 +547,18 @@ fn match_rules(
         let globs = edge_targets(&edges, REL_APPLIES_TO_GLOB);
         let note_tools = edge_targets(&edges, REL_APPLIES_TO_TOOL);
 
-        // A note with no edges is repo-wide (or global) and always applies.
+        // A note with no edges is repo-wide (or global) and always applies
+        // unless `scoped_only` is requested (JIT PreToolUse mode).
         if globs.is_empty() && note_tools.is_empty() {
-            matched.push(MatchedRule {
-                note,
-                matched_globs: Vec::new(),
-                matched_tools: Vec::new(),
-                globs,
-                tools: note_tools,
-            });
+            if !scoped_only {
+                matched.push(MatchedRule {
+                    note,
+                    matched_globs: Vec::new(),
+                    matched_tools: Vec::new(),
+                    globs,
+                    tools: note_tools,
+                });
+            }
             continue;
         }
 
@@ -374,6 +576,10 @@ fn match_rules(
                 .cloned()
                 .collect()
         };
+
+        if scoped_only && matched_globs.is_empty() && matched_tools.is_empty() {
+            continue;
+        }
 
         let glob_ok = globs.is_empty() || files.is_empty() || !matched_globs.is_empty();
         let tool_ok = note_tools.is_empty() || tools.is_empty() || !matched_tools.is_empty();
@@ -900,5 +1106,188 @@ mod tests {
         assert_eq!(parse_hook_cwd_from_json(""), None);
         assert_eq!(parse_hook_cwd_from_json("{}"), None);
         assert_eq!(parse_hook_cwd_from_json("not json"), None);
+    }
+
+    #[test]
+    fn scoped_only_excludes_unscoped_and_unmatched_rules() {
+        let db = Db::open_in_memory().unwrap();
+        seed_rules(&db);
+
+        // No files or tools supplied: nothing actively matched.
+        let empty = resolve_context(
+            &db,
+            &ContextOptions {
+                repo: Some(REPO.to_string()),
+                rules_only: true,
+                scoped_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(empty.rules.is_empty());
+
+        // Matching file only: keeps matching glob rule, skips unscoped and tool rules.
+        let rust_only = resolve_context(
+            &db,
+            &ContextOptions {
+                repo: Some(REPO.to_string()),
+                files: vec!["src/commands.rs".to_string()],
+                rules_only: true,
+                scoped_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rule_ids(&rust_only), vec!["rust".to_string()]);
+
+        // Matching tool only: keeps matching tool rule, skips unscoped and glob rules.
+        let bash_only = resolve_context(
+            &db,
+            &ContextOptions {
+                repo: Some(REPO.to_string()),
+                tools: vec!["bash".to_string()],
+                rules_only: true,
+                scoped_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rule_ids(&bash_only), vec!["bash".to_string()]);
+
+        // Unmatched file and tool: returns nothing.
+        let unmatched = resolve_context(
+            &db,
+            &ContextOptions {
+                repo: Some(REPO.to_string()),
+                files: vec!["README.md".to_string()],
+                tools: vec!["read".to_string()],
+                rules_only: true,
+                scoped_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(unmatched.rules.is_empty());
+
+        // Matching both file and tool: returns both scoped rules, still no unscoped rules.
+        let both = resolve_context(
+            &db,
+            &ContextOptions {
+                repo: Some(REPO.to_string()),
+                files: vec!["src/main.rs".to_string()],
+                tools: vec!["bash".to_string()],
+                rules_only: true,
+                scoped_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut ids = rule_ids(&both);
+        ids.sort();
+        assert_eq!(ids, vec!["bash".to_string(), "rust".to_string()]);
+    }
+
+    #[test]
+    fn parse_pre_tool_use_json_handles_claude_antigravity_and_generic_shapes() {
+        let claude = parse_pre_tool_use_json(
+            r#"{
+                "session_id": "sess-abc",
+                "cwd": "/tmp/repo",
+                "tool_name": "Edit",
+                "tool_input": { "file_path": "/tmp/repo/src/lib.rs" }
+            }"#,
+        );
+        assert_eq!(claude.session_id.as_deref(), Some("sess-abc"));
+        assert_eq!(claude.cwd, Some(PathBuf::from("/tmp/repo")));
+        assert_eq!(claude.tools, vec!["edit"]);
+        assert_eq!(claude.files, vec!["/tmp/repo/src/lib.rs"]);
+
+        let agy = parse_pre_tool_use_json(
+            r#"{
+                "conversationId": "conv-123",
+                "workspacePaths": ["/tmp/ws"],
+                "toolName": "Write",
+                "tool_input": { "TargetFile": "src/main.rs", "Path": "src/other.rs" }
+            }"#,
+        );
+        assert_eq!(agy.session_id.as_deref(), Some("conv-123"));
+        assert_eq!(agy.cwd, Some(PathBuf::from("/tmp/ws")));
+        assert_eq!(agy.tools, vec!["write"]);
+        assert_eq!(agy.files, vec!["src/other.rs", "src/main.rs"]);
+
+        let bash = parse_pre_tool_use_json(
+            r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#,
+        );
+        assert_eq!(bash.tools, vec!["bash"]);
+        assert!(bash.files.is_empty());
+        assert!(bash.session_id.is_none());
+
+        assert_eq!(parse_pre_tool_use_json(""), PreToolUseInput::default());
+        assert_eq!(
+            parse_pre_tool_use_json("not json"),
+            PreToolUseInput::default()
+        );
+    }
+
+    #[test]
+    fn filter_unseen_rules_dedupes_per_session() {
+        let db = Db::open_in_memory().unwrap();
+        seed_rules(&db);
+        let dir = tempfile::tempdir().unwrap();
+
+        let matched = resolve_context(
+            &db,
+            &ContextOptions {
+                repo: Some(REPO.to_string()),
+                files: vec!["src/main.rs".to_string()],
+                scoped_only: true,
+                rules_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .rules;
+        assert_eq!(matched.len(), 1);
+
+        // First call for session-1 emits the rule.
+        let first = filter_unseen_rules_in_dir(matched.clone(), Some("session-1"), dir.path());
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].note.id, "rust");
+
+        // Second call for session-1 returns empty.
+        let second = filter_unseen_rules_in_dir(matched.clone(), Some("session-1"), dir.path());
+        assert!(second.is_empty());
+
+        // Different session still receives the rule.
+        let other_sess = filter_unseen_rules_in_dir(matched.clone(), Some("session-2"), dir.path());
+        assert_eq!(other_sess.len(), 1);
+
+        // Missing session id does not filter.
+        let no_sess = filter_unseen_rules_in_dir(matched.clone(), None, dir.path());
+        assert_eq!(no_sess.len(), 1);
+
+        // Adding a new rule emits only the new one for session-1.
+        let with_bash = resolve_context(
+            &db,
+            &ContextOptions {
+                repo: Some(REPO.to_string()),
+                files: vec!["src/main.rs".to_string()],
+                tools: vec!["bash".to_string()],
+                scoped_only: true,
+                rules_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .rules;
+        let incremental = filter_unseen_rules_in_dir(with_bash, Some("session-1"), dir.path());
+        assert_eq!(incremental.len(), 1);
+        assert_eq!(incremental[0].note.id, "bash");
+
+        assert_eq!(
+            sanitize_session_key("a/b:c_1-2"),
+            Some("abc_1-2".to_string())
+        );
+        assert_eq!(sanitize_session_key("///"), None);
     }
 }
