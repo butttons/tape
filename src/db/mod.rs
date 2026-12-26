@@ -82,10 +82,49 @@ impl Db {
         // In-memory databases answer "memory" instead of "wal"; both are fine.
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         conn.execute_batch(SCHEMA)?;
+        Self::migrate(&conn)?;
         Ok(Self {
             conn,
             max_tool_output_bytes: crate::config::DEFAULT_MAX_TOOL_OUTPUT_BYTES,
         })
+    }
+
+    fn migrate(conn: &Connection) -> Result<()> {
+        let table_has_expires = Self::has_column(conn, "notes", "expires_at")?;
+        if !table_has_expires {
+            conn.execute_batch("ALTER TABLE notes ADD COLUMN expires_at INTEGER;")?;
+        }
+        let view_has_expires = Self::has_column(conn, "active_notes", "expires_at")?;
+        if !view_has_expires {
+            conn.execute_batch(
+                "DROP VIEW IF EXISTS active_notes;
+                 CREATE VIEW active_notes AS
+                 SELECT n.id,
+                        n.content,
+                        n.scope,
+                        n.repo_slug,
+                        n.source_msg_id,
+                        n.supersedes_id,
+                        n.is_tombstone,
+                        n.author_id,
+                        n.machine_id,
+                        n.created_at,
+                        n.expires_at
+                 FROM notes n
+                 WHERE n.is_tombstone = 0
+                   AND NOT EXISTS (SELECT 1 FROM notes s WHERE s.supersedes_id = n.id);",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+        let sql = format!("PRAGMA table_info({table})");
+        let mut stmt = conn.prepare(&sql)?;
+        let cols = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(cols.iter().any(|c| c == column))
     }
 
     /// Override the maximum byte length stored for `tool_calls.output`.
@@ -176,6 +215,8 @@ pub struct NoteRow {
     pub author_id: String,
     pub machine_id: String,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

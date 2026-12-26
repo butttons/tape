@@ -364,6 +364,7 @@ mod tests {
             author_id: "alice".to_string(),
             machine_id: "machine-a".to_string(),
             created_at: 1,
+            expires_at: None,
         };
         scrub_note(&mut note);
         assert!(note.content.contains("[REDACTED:stripe_key]"));

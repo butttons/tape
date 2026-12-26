@@ -1172,6 +1172,7 @@ mod tests {
             author_id: "alice".to_string(),
             machine_id: machine.to_string(),
             created_at: 1_700_000_000_300,
+            expires_at: None,
         }
     }
 

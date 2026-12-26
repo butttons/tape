@@ -156,6 +156,12 @@ pub enum Command {
         /// Message the rule was learned from (id or prefix).
         #[arg(long, value_name = "MSG_ID")]
         from: Option<String>,
+        /// Relative lifetime before the rule expires (e.g. 30m, 12h, 2d, 1w, 2d12h).
+        #[arg(long, value_name = "DURATION", conflicts_with = "expires")]
+        ttl: Option<String>,
+        /// Expiry date or timestamp (e.g. 2026-12-28 or 2026-12-28T12:00:00Z).
+        #[arg(long, value_name = "DATE_OR_RFC3339", conflicts_with = "ttl")]
+        expires: Option<String>,
     },
 
     /// Replace a rule with a new version (the old one stops applying).
@@ -174,6 +180,12 @@ pub enum Command {
         /// Promote the replacement to team scope.
         #[arg(long)]
         team: bool,
+        /// Relative lifetime before the replacement expires (e.g. 30m, 12h, 2d, 1w, 2d12h).
+        #[arg(long, value_name = "DURATION", conflicts_with = "expires")]
+        ttl: Option<String>,
+        /// Expiry date or timestamp (e.g. 2026-12-28 or 2026-12-28T12:00:00Z).
+        #[arg(long, value_name = "DATE_OR_RFC3339", conflicts_with = "ttl")]
+        expires: Option<String>,
     },
 
     /// Tombstone a rule so it stops applying.
@@ -197,6 +209,9 @@ pub enum Command {
         /// Repository slug, or its trailing segment.
         #[arg(long)]
         repo: Option<String>,
+        /// Include expired rules (expires_at <= now).
+        #[arg(long)]
+        include_expired: bool,
     },
 
     /// Run a read-only SQL query against the database.
@@ -539,6 +554,8 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
             global,
             team,
             from,
+            ttl,
+            expires,
         } => {
             let db = Db::open(&config.db_path)?;
             let repo_slug = if *global {
@@ -547,7 +564,10 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
                 default_repo_slug(repo.as_deref())?
             };
             let scope = if *team { "team" } else { "personal" };
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let expires_at = resolve_expires_at(ttl.as_deref(), expires.as_deref(), now_ms)?;
             let mut note = new_note(config, rule, scope, repo_slug);
+            note.expires_at = expires_at;
             note.source_msg_id = match from.as_deref() {
                 Some(id) => Some(resolve_source_msg(&db, id)?),
                 None => None,
@@ -564,6 +584,8 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
             tool,
             repo,
             team,
+            ttl,
+            expires,
         } => {
             let db = Db::open(&config.db_path)?;
             let old = resolve_note(&db, old_id)?;
@@ -572,8 +594,11 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
                 _ => old.repo_slug.clone(),
             };
             let scope = if *team { "team" } else { old.scope.as_str() };
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let expires_at = resolve_expires_at(ttl.as_deref(), expires.as_deref(), now_ms)?;
             let mut note = new_note(config, new_rule, scope, repo_slug);
             note.supersedes_id = Some(old.id.clone());
+            note.expires_at = expires_at;
             db.insert_note(&note)?;
             let edges = if glob.is_empty() && tool.is_empty() {
                 carry_forward_edges(&db, config, &note, &old)?
@@ -674,14 +699,17 @@ pub fn dispatch(cli: &Cli, config: &Config) -> Result<()> {
                     }
                 }
                 NoteCommand::List { repo } => {
-                    emit_notes(&db, repo.as_deref(), json)?;
+                    emit_notes(&db, repo.as_deref(), false, json)?;
                 }
             }
         }
 
-        Command::Notes { repo } => {
+        Command::Notes {
+            repo,
+            include_expired,
+        } => {
             let db = open_db(config, no_sync)?;
-            emit_notes(&db, repo.as_deref(), json)?;
+            emit_notes(&db, repo.as_deref(), *include_expired, json)?;
         }
 
         Command::Sql { sql, no_truncate } => {
@@ -1097,34 +1125,116 @@ pub(crate) fn open_db(config: &Config, no_sync: bool) -> Result<Db> {
     Ok(db)
 }
 
-/// Parse a human duration string such as `30d`, `14d`, `7d`, `12h`, `45m`,
-/// `2w`, or `60s` into milliseconds.
+/// Parse a human duration string such as `30d`, `12h`, `45m`, `2w`, `60s`,
+/// or compound forms such as `2d12h` or `1w2d3h4m5s` into milliseconds.
 pub(crate) fn parse_duration_ms(raw: &str) -> Result<i64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        bail!("duration cannot be empty (expected e.g. 30d, 14d, 7d, 12h)");
+        bail!("duration cannot be empty (expected e.g. 30m, 12h, 2d, 1w, 2d12h)");
     }
-    let split_idx = trimmed
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(trimmed.len());
-    let (num_str, unit) = trimmed.split_at(split_idx);
-    let value: i64 = num_str
-        .parse()
-        .with_context(|| format!("invalid duration '{trimmed}' (expected e.g. 30d, 14d, 7d)"))?;
-    if value < 0 {
-        bail!("duration cannot be negative: '{trimmed}'");
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    let mut total_ms: i64 = 0;
+    let mut parsed_any = false;
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'-' {
+            bail!(
+                "duration cannot be negative: '{trimmed}' (expected e.g. 30m, 12h, 2d, 1w, 2d12h)"
+            );
+        }
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start {
+            bail!("invalid duration '{trimmed}' (expected e.g. 30m, 12h, 2d, 1w, 2d12h)");
+        }
+        let value: i64 = trimmed[num_start..i].parse().with_context(|| {
+            format!("invalid duration '{trimmed}' (expected e.g. 30m, 12h, 2d, 1w, 2d12h)")
+        })?;
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit = trimmed[unit_start..i].to_ascii_lowercase();
+        let unit_ms: i64 = match unit.as_str() {
+            "s" | "sec" | "secs" => 1_000,
+            "m" | "min" | "mins" => 60 * 1_000,
+            "h" | "hr" | "hrs" => 3_600 * 1_000,
+            "d" | "day" | "days" => 86_400 * 1_000,
+            "w" | "week" | "weeks" => 7 * 86_400 * 1_000,
+            other => {
+                bail!("unsupported duration unit '{other}' in '{trimmed}' (use s, m, h, d, or w; e.g. 30m, 12h, 2d12h)")
+            }
+        };
+        let part_ms = value
+            .checked_mul(unit_ms)
+            .with_context(|| format!("duration overflow: '{trimmed}'"))?;
+        total_ms = total_ms
+            .checked_add(part_ms)
+            .with_context(|| format!("duration overflow: '{trimmed}'"))?;
+        parsed_any = true;
     }
-    let unit_ms: i64 = match unit.trim().to_ascii_lowercase().as_str() {
-        "s" | "sec" | "secs" => 1_000,
-        "m" | "min" | "mins" => 60 * 1_000,
-        "h" | "hr" | "hrs" => 3_600 * 1_000,
-        "d" | "day" | "days" => 86_400 * 1_000,
-        "w" | "week" | "weeks" => 7 * 86_400 * 1_000,
-        other => bail!("unsupported duration unit '{other}' in '{trimmed}' (use s, m, h, d, or w)"),
-    };
-    value
-        .checked_mul(unit_ms)
-        .with_context(|| format!("duration overflow: '{trimmed}'"))
+
+    if !parsed_any {
+        bail!("invalid duration '{trimmed}' (expected e.g. 30m, 12h, 2d, 1w, 2d12h)");
+    }
+    Ok(total_ms)
+}
+
+/// Parse an absolute expiry date (`YYYY-MM-DD`, end-of-day UTC) or RFC3339
+/// timestamp into Unix epoch milliseconds.
+pub(crate) fn parse_expires_at(raw: &str) -> Result<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("expiry cannot be empty (expected YYYY-MM-DD or RFC3339, e.g. 2026-12-28 or 2026-12-28T12:00:00Z)");
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt.timestamp_millis());
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let dt = date
+            .and_hms_milli_opt(23, 59, 59, 999)
+            .context("invalid date")?
+            .and_utc();
+        return Ok(dt.timestamp_millis());
+    }
+    bail!(
+        "invalid expiry '{trimmed}' (expected YYYY-MM-DD or RFC3339 timestamp, e.g. 2026-12-28 or 2026-12-28T12:00:00Z)"
+    )
+}
+
+/// Resolve mutually exclusive `--ttl` / `--expires` inputs into an optional
+/// Unix epoch millisecond expiry timestamp.
+pub(crate) fn resolve_expires_at(
+    ttl: Option<&str>,
+    expires: Option<&str>,
+    now_ms: i64,
+) -> Result<Option<i64>> {
+    match (ttl, expires) {
+        (Some(_), Some(_)) => bail!(
+            "--ttl and --expires are mutually exclusive — pass only one (e.g. --ttl 2d12h OR --expires 2026-12-28)"
+        ),
+        (Some(raw), None) => {
+            let ms = parse_duration_ms(raw)?;
+            if ms <= 0 {
+                bail!("--ttl must be greater than 0 (e.g. 30m, 12h, 2d, 1w, 2d12h)");
+            }
+            let ts = now_ms
+                .checked_add(ms)
+                .with_context(|| format!("--ttl overflow: '{raw}'"))?;
+            Ok(Some(ts))
+        }
+        (None, Some(raw)) => Ok(Some(parse_expires_at(raw)?)),
+        (None, None) => Ok(None),
+    }
 }
 
 /// Decide what `tape sync` should do: `(run_local_ingest, run_remote_sync)`.
@@ -1176,6 +1286,7 @@ pub(crate) fn new_note(
         author_id: config.author_id.clone(),
         machine_id: config.machine_id.clone(),
         created_at: chrono::Utc::now().timestamp_millis(),
+        expires_at: None,
     }
 }
 
@@ -1328,8 +1439,9 @@ fn emit_note(note: &NoteRow, edges: &[EdgeRow], json: bool) -> Result<()> {
     Ok(())
 }
 
-fn emit_notes(db: &Db, repo: Option<&str>, json: bool) -> Result<()> {
-    let notes = db.list_active_notes(repo)?;
+fn emit_notes(db: &Db, repo: Option<&str>, include_expired: bool, json: bool) -> Result<()> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let notes = db.list_active_notes_at(repo, include_expired, now_ms)?;
     let mut edges_by_note: HashMap<String, Vec<EdgeRow>> = HashMap::new();
     for note in &notes {
         edges_by_note.insert(note.id.clone(), db.get_edges_for_src(&note.id)?);
@@ -1342,7 +1454,10 @@ fn emit_notes(db: &Db, repo: Option<&str>, json: bool) -> Result<()> {
     } else if notes.is_empty() {
         println!("no notes — try: tape pin \"<rule>\" (or: tape guide notes)");
     } else {
-        println!("{}", format::render_notes(&notes, &edges_by_note));
+        println!(
+            "{}",
+            format::render_notes_at(&notes, &edges_by_note, now_ms)
+        );
     }
     Ok(())
 }
@@ -1557,6 +1672,8 @@ mod tests {
             global: false,
             team: false,
             from: None,
+            ttl: None,
+            expires: None,
         }
     }
 
@@ -1586,6 +1703,8 @@ mod tests {
                 global: false,
                 team: true,
                 from: Some("m1".to_string()),
+                ttl: None,
+                expires: None,
             },
         )
         .unwrap();
@@ -1626,6 +1745,8 @@ mod tests {
                 global: true,
                 team: false,
                 from: Some("m".to_string()),
+                ttl: None,
+                expires: None,
             },
         )
         .unwrap();
@@ -1688,6 +1809,8 @@ mod tests {
                 tool: vec![],
                 repo: None,
                 team: false,
+                ttl: None,
+                expires: None,
             },
         )
         .unwrap();
@@ -1729,6 +1852,8 @@ mod tests {
                 tool: vec![],
                 repo: None,
                 team: true,
+                ttl: None,
+                expires: None,
             },
         )
         .unwrap();
@@ -1758,6 +1883,8 @@ mod tests {
                 tool: vec![],
                 repo: None,
                 team: false,
+                ttl: None,
+                expires: None,
             },
         )
         .unwrap_err();
@@ -1773,6 +1900,8 @@ mod tests {
                 tool: vec![],
                 repo: None,
                 team: false,
+                ttl: None,
+                expires: None,
             },
         )
         .unwrap_err();
@@ -1905,6 +2034,8 @@ mod tests {
                 global: true,
                 team: false,
                 from: None,
+                ttl: None,
+                expires: None,
             },
         )
         .unwrap();
@@ -1918,6 +2049,8 @@ mod tests {
                 global: false,
                 team: false,
                 from: None,
+                ttl: None,
+                expires: None,
             },
         )
         .unwrap();
@@ -1931,6 +2064,8 @@ mod tests {
                 global: false,
                 team: false,
                 from: None,
+                ttl: None,
+                expires: None,
             },
         )
         .unwrap();
@@ -2006,6 +2141,8 @@ mod tests {
                 tool: vec![],
                 repo: None,
                 team: false,
+                ttl: None,
+                expires: None,
             },
         )
         .unwrap();
@@ -2125,6 +2262,7 @@ mod tests {
                 global,
                 team,
                 from,
+                ..
             } => {
                 assert_eq!(rule, "use pnpm");
                 assert_eq!(glob, vec!["pnpm-lock.yaml", "src/**/*.rs"]);
@@ -2171,6 +2309,7 @@ mod tests {
                 tool,
                 repo,
                 team,
+                ..
             } => {
                 assert_eq!(old_id, "0192abcd");
                 assert_eq!(new_rule, "new rule");
@@ -2405,7 +2544,7 @@ mod tests {
 
         let cli = Cli::try_parse_from(["tape", "notes", "--repo", REPO]).unwrap();
         match cli.command {
-            Command::Notes { repo } => assert_eq!(repo.as_deref(), Some(REPO)),
+            Command::Notes { repo, .. } => assert_eq!(repo.as_deref(), Some(REPO)),
             other => panic!("unexpected command: {other:?}"),
         }
 
@@ -2459,6 +2598,64 @@ mod tests {
         assert!(parse_duration_ms("30").is_err());
         assert!(parse_duration_ms("10x").is_err());
         assert!(parse_duration_ms("-5d").is_err());
+        assert_eq!(
+            parse_duration_ms("2d12h").unwrap(),
+            2 * 86_400_000 + 12 * 3_600_000
+        );
+        assert_eq!(
+            parse_duration_ms("1w2d3h4m5s").unwrap(),
+            (7 + 2) * 86_400_000 + 3 * 3_600_000 + 4 * 60_000 + 5_000
+        );
+    }
+
+    #[test]
+    fn parse_expires_at_and_resolve_mutually_exclusive() {
+        let now_ms = 1_700_000_000_000;
+        assert_eq!(resolve_expires_at(None, None, now_ms).unwrap(), None);
+        assert_eq!(
+            resolve_expires_at(Some("2d12h"), None, now_ms).unwrap(),
+            Some(now_ms + 2 * 86_400_000 + 12 * 3_600_000)
+        );
+        assert!(resolve_expires_at(Some("0s"), None, now_ms).is_err());
+        let date_ts = parse_expires_at("2026-12-28").unwrap();
+        assert_eq!(
+            chrono::DateTime::from_timestamp_millis(date_ts)
+                .unwrap()
+                .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                .to_string(),
+            "2026-12-28T23:59:59.999Z"
+        );
+        let rfc_ts = parse_expires_at("2026-12-28T10:30:00Z").unwrap();
+        assert_eq!(
+            chrono::DateTime::from_timestamp_millis(rfc_ts)
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "2026-12-28T10:30:00Z"
+        );
+        assert!(parse_expires_at("not-a-date").is_err());
+        let err = resolve_expires_at(Some("1d"), Some("2026-12-28"), now_ms)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mutually exclusive"), "{err}");
+
+        assert!(Cli::try_parse_from([
+            "tape",
+            "pin",
+            "rule",
+            "--ttl",
+            "1d",
+            "--expires",
+            "2026-12-28"
+        ])
+        .is_err());
+        let cli = Cli::try_parse_from(["tape", "notes", "--include-expired"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Notes {
+                include_expired: true,
+                ..
+            }
+        ));
     }
 
     #[test]

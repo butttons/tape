@@ -730,6 +730,7 @@ impl GenericState<'_> {
             author_id: self.ctx.author_id.clone(),
             machine_id: self.ctx.machine_id.clone(),
             created_at,
+            expires_at: record.get("expires_at").and_then(Value::as_i64),
         })?;
         Ok(())
     }

@@ -535,6 +535,12 @@ fn tool_pin(args: &Args<'_>, config: &Config) -> Result<String> {
     let team = args.bool_or("team", false)?;
     let repo = args.optional_str("repo")?;
     let from = args.optional_str("from")?;
+    let ttl = args.optional_str("ttl")?;
+    let expires_at = args.optional_str("expires_at")?;
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let expires_ms =
+        crate::commands::resolve_expires_at(ttl.as_deref(), expires_at.as_deref(), now_ms)?;
 
     let db = Db::open(&config.db_path)?;
     let repo_slug = if global {
@@ -544,6 +550,7 @@ fn tool_pin(args: &Args<'_>, config: &Config) -> Result<String> {
     };
     let scope = if team { "team" } else { "personal" };
     let mut note = new_note(config, &content, scope, repo_slug);
+    note.expires_at = expires_ms;
     note.source_msg_id = match from.as_deref() {
         Some(id) => Some(resolve_source_msg(&db, id)?),
         None => None,
@@ -560,6 +567,12 @@ fn tool_supersede(args: &Args<'_>, config: &Config) -> Result<String> {
     let tools = args.string_list("tools")?;
     let repo = args.optional_str("repo")?;
     let team = args.bool_or("team", false)?;
+    let ttl = args.optional_str("ttl")?;
+    let expires_at = args.optional_str("expires_at")?;
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let expires_ms =
+        crate::commands::resolve_expires_at(ttl.as_deref(), expires_at.as_deref(), now_ms)?;
 
     let db = Db::open(&config.db_path)?;
     let old = resolve_note(&db, &old_id)?;
@@ -570,6 +583,7 @@ fn tool_supersede(args: &Args<'_>, config: &Config) -> Result<String> {
     let scope = if team { "team" } else { old.scope.as_str() };
     let mut note = new_note(config, &content, scope, repo_slug);
     note.supersedes_id = Some(old.id.clone());
+    note.expires_at = expires_ms;
     db.insert_note(&note)?;
     let edges = if globs.is_empty() && tools.is_empty() {
         carry_forward_edges(&db, config, &note, &old)?
@@ -625,14 +639,16 @@ fn tool_promote(args: &Args<'_>, config: &Config) -> Result<String> {
 
 fn tool_notes(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result<String> {
     let no_sync = args.bool_or("no_sync", default_no_sync)?;
+    let include_expired = args.bool_or("include_expired", false)?;
     let db = open_db(config, no_sync)?;
     let repo = args.optional_str("repo")?;
-    let notes = db.list_active_notes(repo.as_deref())?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let notes = db.list_active_notes_at(repo.as_deref(), include_expired, now_ms)?;
     let mut edges_by_note: HashMap<String, Vec<EdgeRow>> = HashMap::new();
     for note in &notes {
         edges_by_note.insert(note.id.clone(), db.get_edges_for_src(&note.id)?);
     }
-    Ok(format::render_notes(&notes, &edges_by_note))
+    Ok(format::render_notes_at(&notes, &edges_by_note, now_ms))
 }
 
 fn tool_sql(args: &Args<'_>, config: &Config, default_no_sync: bool) -> Result<String> {
@@ -1017,6 +1033,14 @@ fn tool_definitions() -> Value {
                     "from": {
                         "type": "string",
                         "description": "Message id or prefix the rule was learned from."
+                    },
+                    "ttl": {
+                        "type": "string",
+                        "description": "Optional relative lifetime before expiry, e.g. 30m, 12h, 2d, 1w, 2d12h. Mutually exclusive with expires_at."
+                    },
+                    "expires_at": {
+                        "type": "string",
+                        "description": "Optional expiry date (YYYY-MM-DD, end-of-day UTC) or RFC3339 timestamp. Mutually exclusive with ttl."
                     }
                 },
                 "required": ["content"]
@@ -1053,6 +1077,14 @@ fn tool_definitions() -> Value {
                     "team": {
                         "type": "boolean",
                         "description": "Create the replacement at team scope."
+                    },
+                    "ttl": {
+                        "type": "string",
+                        "description": "Optional relative lifetime before expiry, e.g. 30m, 12h, 2d, 1w, 2d12h. Mutually exclusive with expires_at."
+                    },
+                    "expires_at": {
+                        "type": "string",
+                        "description": "Optional expiry date (YYYY-MM-DD, end-of-day UTC) or RFC3339 timestamp. Mutually exclusive with ttl."
                     }
                 },
                 "required": ["old_id", "content"]
@@ -1088,13 +1120,17 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "tape_notes",
-            "description": "List every active rule with its scope, repository, glob and tool edges. Full ids are printed so they can feed tape_supersede / tape_unpin / tape_promote.",
+            "description": "List every active rule with its scope, repository, glob/tool edges, and expiry info when present. Full ids are printed so they can feed tape_supersede / tape_unpin / tape_promote.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "repo": {
                         "type": "string",
                         "description": "Restrict to one repository plus global notes."
+                    },
+                    "include_expired": {
+                        "type": "boolean",
+                        "description": "Include expired rules (expires_at <= now)."
                     },
                     "no_sync": {
                         "type": "boolean",
@@ -1105,7 +1141,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "tape_sql",
-            "description": "Run one strictly read-only SQL query. Timestamps are Unix epoch milliseconds (UTC integers). JSONB columns (args, meta) use `args ->> '$.key'` or `json(col)`. Tables/views: sessions(id, parent_session_id, root_session_id, parent_tool_call_id, agent_name, harness, native_id, repo_slug, project_path, git_branch, author_id, machine_id, started_at, meta); messages(id, session_id, parent_id, role, content, author_id, machine_id, timestamp, meta); tool_calls(id, session_id, message_id, name, args, output, is_error, author_id, machine_id, timestamp); notes(id, content, scope, repo_slug, source_msg_id, supersedes_id, is_tombstone, author_id, machine_id, created_at); active_notes(view with same columns as notes, hiding tombstoned/superseded); edges(id, src_id, rel, dst_id, scope, author_id, machine_id, created_at).",
+            "description": "Run one strictly read-only SQL query. Timestamps are Unix epoch milliseconds (UTC integers). JSONB columns (args, meta) use `args ->> '$.key'` or `json(col)`. Tables/views: sessions(id, parent_session_id, root_session_id, parent_tool_call_id, agent_name, harness, native_id, repo_slug, project_path, git_branch, author_id, machine_id, started_at, meta); messages(id, session_id, parent_id, role, content, author_id, machine_id, timestamp, meta); tool_calls(id, session_id, message_id, name, args, output, is_error, author_id, machine_id, timestamp); notes(id, content, scope, repo_slug, source_msg_id, supersedes_id, is_tombstone, author_id, machine_id, created_at, expires_at); active_notes(view with same columns as notes, hiding tombstoned/superseded); edges(id, src_id, rel, dst_id, scope, author_id, machine_id, created_at).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1639,7 +1675,7 @@ milliseconds (UTC integers). JSONB columns (`args`, `meta`) use
 - `sessions(id, parent_session_id, root_session_id, parent_tool_call_id, agent_name, harness, native_id, repo_slug, project_path, git_branch, author_id, machine_id, started_at, meta)`
 - `messages(id, session_id, parent_id, role, content, author_id, machine_id, timestamp, meta)`
 - `tool_calls(id, session_id, message_id, name, args, output, is_error, author_id, machine_id, timestamp)`
-- `notes(id, content, scope, repo_slug, source_msg_id, supersedes_id, is_tombstone, author_id, machine_id, created_at)`
+- `notes(id, content, scope, repo_slug, source_msg_id, supersedes_id, is_tombstone, author_id, machine_id, created_at, expires_at)`
 - `active_notes` (view with same columns as `notes`, hiding tombstoned/superseded)
 - `edges(id, src_id, rel, dst_id, scope, author_id, machine_id, created_at)`
 "#;
@@ -2420,6 +2456,7 @@ mod tests {
             author_id: "alice".to_string(),
             machine_id: "m1".to_string(),
             created_at: 1_700_000_000_000,
+            expires_at: None,
         })
         .unwrap();
         drop(db);
@@ -3141,6 +3178,7 @@ mod tests {
             author_id: "tester".to_string(),
             machine_id: "test-machine".to_string(),
             created_at: 4,
+            expires_at: None,
         })
         .unwrap();
         drop(db);
@@ -3233,5 +3271,96 @@ mod tests {
         assert!(roots_all_text.contains("n-mcp"));
         assert!(!roots_all_text.contains("m-c1"));
         assert!(!roots_all_text.contains("m-c2"));
+    }
+
+    #[test]
+    fn mcp_pin_ttl_and_notes_include_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let responses = run_session(
+            &config,
+            &[
+                tool_call(
+                    1,
+                    "tape_pin",
+                    json!({
+                        "content": "temporary future rule",
+                        "repo": REPO,
+                        "ttl": "2d12h"
+                    }),
+                ),
+                tool_call(
+                    2,
+                    "tape_pin",
+                    json!({
+                        "content": "already expired rule",
+                        "repo": REPO,
+                        "expires_at": "2020-01-01T00:00:00Z"
+                    }),
+                ),
+                tool_call(
+                    3,
+                    "tape_pin",
+                    json!({
+                        "content": "bad mutually exclusive",
+                        "repo": REPO,
+                        "ttl": "1d",
+                        "expires_at": "2026-12-28"
+                    }),
+                ),
+                tool_call(4, "tape_notes", json!({ "repo": REPO })),
+                tool_call(
+                    5,
+                    "tape_notes",
+                    json!({ "repo": REPO, "include_expired": true }),
+                ),
+            ],
+        );
+
+        let pin_future = responses[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(pin_future.contains("temporary future rule"), "{pin_future}");
+        assert!(pin_future.contains("[expires: "), "{pin_future}");
+
+        let pin_expired = responses[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            pin_expired.contains("already expired rule"),
+            "{pin_expired}"
+        );
+        assert!(
+            pin_expired.contains("[expired: 2020-01-01 00:00Z]"),
+            "{pin_expired}"
+        );
+
+        assert_eq!(responses[2]["result"]["isError"], json!(true));
+        let err_text = responses[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(err_text.contains("mutually exclusive"), "{err_text}");
+
+        let active_notes = responses[3]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            active_notes.contains("temporary future rule"),
+            "{active_notes}"
+        );
+        assert!(
+            !active_notes.contains("already expired rule"),
+            "{active_notes}"
+        );
+
+        let all_notes = responses[4]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(all_notes.contains("temporary future rule"), "{all_notes}");
+        assert!(all_notes.contains("already expired rule"), "{all_notes}");
+        assert!(
+            all_notes.contains("[expired: 2020-01-01 00:00Z]"),
+            "{all_notes}"
+        );
     }
 }
