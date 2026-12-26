@@ -20,11 +20,11 @@ Core commands:
   tape list [--repo SLUG] [--harness H] [--all] [--tree ID] [--limit N]
   tape history <file> [--repo SLUG] [--limit N]
   tape diagnose <query> [--repo SLUG] [--limit N]
-  tape pin <rule> [--glob PAT]... [--tool NAME]... [--repo SLUG|--global] [--team] [--from MSG_ID]
-  tape supersede <old_id> <new_rule> [--glob PAT]... [--tool NAME]... [--repo SLUG] [--team]
+  tape pin <rule> [--glob PAT]... [--tool NAME]... [--repo SLUG|--global] [--team] [--from MSG_ID] [--ttl DUR|--expires DATE]
+  tape supersede <old_id> <new_rule> [--glob PAT]... [--tool NAME]... [--repo SLUG] [--team] [--ttl DUR|--expires DATE]
   tape unpin <id>            (aliases: rm, delete; appends tombstone)
   tape promote <id>          (copies personal rule + edges to team scope)
-  tape notes [--repo SLUG]   (lists active rules with full IDs)
+  tape notes [--repo SLUG] [--include-expired]   (lists active rules with full IDs)
   tape sync [--local|--push|--pull] [--rules-only] [--repo SLUG] [--remote NAME] [--team]
   tape status [--repo SLUG] [--remote NAME]
   tape sql <query> [--no-truncate]
@@ -80,14 +80,16 @@ const NOTES: &str = "\
 tape notes / pin / supersede / unpin / promote — append-only durable rules
 
 Usage:
-  tape notes [--repo SLUG]
-  tape pin <rule> [--glob PAT]... [--tool NAME]... [--repo SLUG|--global] [--team] [--from MSG_ID]
-  tape supersede <old_id> <new_rule> [--glob PAT]... [--tool NAME]... [--repo SLUG] [--team]
+  tape notes [--repo SLUG] [--include-expired]
+  tape pin <rule> [--glob PAT]... [--tool NAME]... [--repo SLUG|--global] [--team] [--from MSG_ID] [--ttl DUR|--expires DATE]
+  tape supersede <old_id> <new_rule> [--glob PAT]... [--tool NAME]... [--repo SLUG] [--team] [--ttl DUR|--expires DATE]
   tape unpin <id>       (aliases: rm, delete)
   tape promote <id>
 
 Key behavior:
   - `tape notes` prints FULL UUIDv7 IDs so output pipes cleanly into supersede/unpin/promote.
+  - `--ttl <DURATION>` (e.g. `30m`, `12h`, `2d`, `1w`, `2d12h`) and `--expires <YYYY-MM-DD|RFC3339>` set optional expiry (mutually exclusive).
+  - Expired rules (`expires_at <= now`) are hidden from `tape context` and `tape notes` unless `--include-expired` is passed.
   - Omitting --glob/--tool on `supersede` inherits the old note's edges.
   - Passing --glob/--tool on `supersede` replaces the inherited edges.
   - `unpin` writes a tombstone row; history is never deleted.
@@ -151,6 +153,8 @@ Usage:
 
 Tips:
   - Pass `--no-sync` in latency-sensitive MCP configs if a background daemon or hook runs sync.
+  - `tape_pin` and `tape_supersede` accept optional `ttl` (e.g. `2d12h`) or `expires_at` (`YYYY-MM-DD` or RFC3339).
+  - `tape_notes` hides expired rules by default; pass `include_expired: true` to inspect them.
   - MCP tool text matches CLI semantics without ANSI formatting.
   - For bulk exploration, CLI commands with --json or TSV piping are often lower overhead.";
 

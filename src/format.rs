@@ -611,6 +611,15 @@ pub fn render_context_rules(report: &ContextReport) -> String {
 /// Full ids are printed so the output can be piped straight into
 /// `supersede` / `unpin` / `promote`.
 pub fn render_notes(notes: &[NoteRow], edges_by_note: &HashMap<String, Vec<EdgeRow>>) -> String {
+    render_notes_at(notes, edges_by_note, chrono::Utc::now().timestamp_millis())
+}
+
+/// Like [`render_notes`], evaluating expiry labels against `now_ms`.
+pub fn render_notes_at(
+    notes: &[NoteRow],
+    edges_by_note: &HashMap<String, Vec<EdgeRow>>,
+    now_ms: i64,
+) -> String {
     if notes.is_empty() {
         return "no notes".to_string();
     }
@@ -621,7 +630,7 @@ pub fn render_notes(notes: &[NoteRow], edges_by_note: &HashMap<String, Vec<EdgeR
             let edges = edges_by_note.get(&note.id).unwrap_or(&empty);
             let globs = edge_targets(edges, REL_APPLIES_TO_GLOB);
             let tools = edge_targets(edges, REL_APPLIES_TO_TOOL);
-            rule_line(
+            let mut line = rule_line(
                 &note.scope,
                 &note.id,
                 Some(note.repo_slug.as_deref().unwrap_or("global")),
@@ -629,7 +638,19 @@ pub fn render_notes(notes: &[NoteRow], edges_by_note: &HashMap<String, Vec<EdgeR
                 &note.content,
                 &globs,
                 &tools,
-            )
+            );
+            if let Some(expires_at) = note.expires_at {
+                let label = if expires_at <= now_ms {
+                    "expired"
+                } else {
+                    "expires"
+                };
+                line.push_str(&format!(
+                    " [{label}: {}Z]",
+                    format_timestamp_short(expires_at)
+                ));
+            }
+            line
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -855,6 +876,7 @@ mod tests {
             author_id: "alice".to_string(),
             machine_id: "m1".to_string(),
             created_at: 1_700_000_000_000,
+            expires_at: None,
         }
     }
 

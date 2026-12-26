@@ -683,6 +683,7 @@ mod tests {
             author_id: "alice".to_string(),
             machine_id: "m1".to_string(),
             created_at: 1_700_000_000_200,
+            expires_at: None,
         })
         .unwrap();
     }

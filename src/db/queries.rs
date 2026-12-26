@@ -49,7 +49,7 @@ const TOOL_CALL_COLS: &str = "id, session_id, message_id, name, json(args), outp
      author_id, machine_id, timestamp";
 
 const NOTE_COLS: &str = "id, content, scope, repo_slug, source_msg_id, supersedes_id, \
-     is_tombstone, author_id, machine_id, created_at";
+     is_tombstone, author_id, machine_id, created_at, expires_at";
 
 const EDGE_COLS: &str = "id, src_id, rel, dst_id, scope, author_id, machine_id, created_at";
 
@@ -295,8 +295,8 @@ impl Db {
         let changed = self.conn.execute(
             "INSERT OR IGNORE INTO notes (
                  id, content, scope, repo_slug, source_msg_id, supersedes_id,
-                 is_tombstone, author_id, machine_id, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 is_tombstone, author_id, machine_id, created_at, expires_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 &n.id,
                 &n.content,
@@ -308,6 +308,7 @@ impl Db {
                 &n.author_id,
                 &n.machine_id,
                 n.created_at,
+                n.expires_at,
             ],
         )?;
         Ok(changed > 0)
@@ -723,35 +724,61 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Active (non-tombstoned, non-superseded) notes.
+    /// Active (non-tombstoned, non-superseded, non-expired) notes.
     ///
     /// With `repo_slug`, returns notes scoped to that repo plus global notes
     /// (`repo_slug IS NULL`). With `None`, returns all active notes across
     /// every repo (used by `tape notes`).
     pub fn list_active_notes(&self, repo_slug: Option<&str>) -> Result<Vec<NoteRow>> {
+        self.list_active_notes_at(repo_slug, false, chrono::Utc::now().timestamp_millis())
+    }
+
+    /// Active (non-tombstoned, non-superseded) notes evaluated at `now_ms`.
+    ///
+    /// When `include_expired` is `false`, rows with `expires_at <= now_ms` are omitted.
+    pub fn list_active_notes_at(
+        &self,
+        repo_slug: Option<&str>,
+        include_expired: bool,
+        now_ms: i64,
+    ) -> Result<Vec<NoteRow>> {
         let sql = format!(
             "SELECT {NOTE_COLS} FROM active_notes
              WHERE (?1 IS NULL OR repo_slug IS NULL OR repo_slug = ?1)
+               AND (?2 = 1 OR expires_at IS NULL OR expires_at > ?3)
              ORDER BY created_at DESC, id DESC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![repo_slug], NoteRow::from_row)?;
+        let rows = stmt.query_map(
+            params![repo_slug, i64::from(include_expired), now_ms],
+            NoteRow::from_row,
+        )?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Active (non-tombstoned, non-superseded) notes visible in a context.
+    /// Active (non-tombstoned, non-superseded, non-expired) notes visible in a context.
     ///
     /// With `Some(slug)`, returns global notes (`repo_slug IS NULL`) plus notes
     /// scoped to `slug`. With `None`, returns ONLY global notes — in SQLite
     /// `repo_slug = NULL` is falsy, so notes belonging to other repos never leak.
     pub fn list_active_notes_for_context(&self, repo_slug: Option<&str>) -> Result<Vec<NoteRow>> {
+        self.list_active_notes_for_context_at(repo_slug, chrono::Utc::now().timestamp_millis())
+    }
+
+    /// Active notes visible in a context evaluated at `now_ms`.
+    pub fn list_active_notes_for_context_at(
+        &self,
+        repo_slug: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Vec<NoteRow>> {
         let sql = format!(
             "SELECT {NOTE_COLS} FROM active_notes
              WHERE (repo_slug IS NULL OR repo_slug = ?1)
+               AND (expires_at IS NULL OR expires_at > ?2)
              ORDER BY created_at DESC, id DESC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![repo_slug], NoteRow::from_row)?;
+        let rows = stmt.query_map(params![repo_slug, now_ms], NoteRow::from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -1810,6 +1837,7 @@ impl NoteRow {
             author_id: row.get(off + 7)?,
             machine_id: row.get(off + 8)?,
             created_at: row.get(off + 9)?,
+            expires_at: row.get(off + 10)?,
         })
     }
 }
@@ -2298,6 +2326,7 @@ mod tests {
             author_id: "alice".to_string(),
             machine_id: "m1".to_string(),
             created_at: 1_700_000_000_000,
+            expires_at: None,
         }
     }
 
@@ -3914,5 +3943,94 @@ mod tests {
             listed[2].first_user_preview.as_deref(),
             Some("First line second line")
         );
+    }
+
+    #[test]
+    fn migrates_legacy_notes_table_without_expires_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE notes (
+                id            TEXT PRIMARY KEY,
+                content       TEXT NOT NULL,
+                scope         TEXT NOT NULL DEFAULT 'personal',
+                repo_slug     TEXT,
+                source_msg_id TEXT,
+                supersedes_id TEXT,
+                is_tombstone  INTEGER NOT NULL DEFAULT 0,
+                author_id     TEXT NOT NULL,
+                machine_id    TEXT NOT NULL,
+                created_at    INTEGER NOT NULL
+            );
+            CREATE VIEW active_notes AS
+            SELECT n.id, n.content, n.scope, n.repo_slug, n.source_msg_id,
+                   n.supersedes_id, n.is_tombstone, n.author_id, n.machine_id, n.created_at
+            FROM notes n
+            WHERE n.is_tombstone = 0
+              AND NOT EXISTS (SELECT 1 FROM notes s WHERE s.supersedes_id = n.id);
+            INSERT INTO notes VALUES ('old-1', 'legacy rule', 'personal', 'github.com/acme/app', NULL, NULL, 0, 'alice', 'm1', 100);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+        let notes = db.list_active_notes(None).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].id, "old-1");
+        assert_eq!(notes[0].expires_at, None);
+    }
+
+    #[test]
+    fn filters_expired_notes_and_serializes_backwards_compatibly() {
+        let db = Db::open_in_memory().unwrap();
+        let now_ms = 2_000_000_000_000_i64;
+
+        let perm = note("n-perm", "permanent rule");
+        let mut active = note("n-active", "active ttl rule");
+        active.expires_at = Some(now_ms + 60_000);
+        let mut expired = note("n-expired", "expired ttl rule");
+        expired.expires_at = Some(now_ms);
+
+        // Backwards-compatible sync serialization: omit expires_at when None.
+        let perm_json = serde_json::to_value(&perm).unwrap();
+        assert!(perm_json.get("expires_at").is_none());
+        let decoded_old: NoteRow = serde_json::from_value(perm_json).unwrap();
+        assert_eq!(decoded_old.expires_at, None);
+
+        let active_json = serde_json::to_value(&active).unwrap();
+        assert_eq!(active_json["expires_at"], now_ms + 60_000);
+
+        db.insert_note(&perm).unwrap();
+        db.insert_note(&active).unwrap();
+        db.insert_note(&expired).unwrap();
+
+        let visible: Vec<_> = db
+            .list_active_notes_at(None, false, now_ms)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        assert!(visible.contains(&"n-perm".to_string()));
+        assert!(visible.contains(&"n-active".to_string()));
+        assert!(!visible.contains(&"n-expired".to_string()));
+
+        let all: Vec<_> = db
+            .list_active_notes_at(None, true, now_ms)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        assert_eq!(all.len(), 3);
+
+        let ctx_visible: Vec<_> = db
+            .list_active_notes_for_context_at(None, now_ms)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        assert!(ctx_visible.contains(&"n-perm".to_string()));
+        assert!(ctx_visible.contains(&"n-active".to_string()));
+        assert!(!ctx_visible.contains(&"n-expired".to_string()));
     }
 }

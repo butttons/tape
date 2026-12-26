@@ -69,7 +69,8 @@ CREATE TABLE IF NOT EXISTS notes (
     is_tombstone  INTEGER NOT NULL DEFAULT 0,
     author_id     TEXT NOT NULL,
     machine_id    TEXT NOT NULL,
-    created_at    INTEGER NOT NULL
+    created_at    INTEGER NOT NULL,
+    expires_at    INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS edges (
@@ -173,7 +174,8 @@ SELECT n.id,
        n.is_tombstone,
        n.author_id,
        n.machine_id,
-       n.created_at
+       n.created_at,
+       n.expires_at
 FROM notes n
 WHERE n.is_tombstone = 0
   AND NOT EXISTS (SELECT 1 FROM notes s WHERE s.supersedes_id = n.id);
