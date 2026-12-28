@@ -268,7 +268,7 @@ pub enum Command {
 
     /// Show sync status (outbound push and inbound pull %) across remotes and projects.
     Status {
-        /// Filter inbound projects by substring (e.g. `zapify`).
+        /// Filter inbound projects by substring (e.g. `acme`).
         #[arg(long)]
         repo: Option<String>,
         /// Restrict to one remote name.
