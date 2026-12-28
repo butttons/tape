@@ -514,10 +514,10 @@ mod tests {
             // rules: 2/2 synced (100%)
             "rules/alice/m1/0000000001.ndjson.zst".to_string(),
             "rules/alice/m1/0000000002.ndjson.zst".to_string(),
-            // zapify-mono: 1/3 synced (33.3%)
-            "segments/github.com/org/zapify-mono/alice/m1/0000000001.ndjson.zst".to_string(),
-            "segments/github.com/org/zapify-mono/alice/m1/0000000002.ndjson.zst".to_string(),
-            "segments/github.com/org/zapify-mono/alice/m1/0000000003.ndjson.zst".to_string(),
+            // acme-mono: 1/3 synced (33.3%)
+            "segments/github.com/org/acme-mono/alice/m1/0000000001.ndjson.zst".to_string(),
+            "segments/github.com/org/acme-mono/alice/m1/0000000002.ndjson.zst".to_string(),
+            "segments/github.com/org/acme-mono/alice/m1/0000000003.ndjson.zst".to_string(),
             // _global: 0/2 synced (0%)
             "segments/_global/bob/m2/0000000001.ndjson.zst".to_string(),
             "segments/_global/bob/m2/0000000002.ndjson.zst".to_string(),
@@ -528,8 +528,8 @@ mod tests {
                 "rules/alice/m1/0000000002.ndjson.zst",
             ),
             cursor(
-                "segments@segments/github.com/org/zapify-mono/alice/m1",
-                "segments/github.com/org/zapify-mono/alice/m1/0000000001.ndjson.zst",
+                "segments@segments/github.com/org/acme-mono/alice/m1",
+                "segments/github.com/org/acme-mono/alice/m1/0000000001.ndjson.zst",
             ),
         ];
 
@@ -549,7 +549,7 @@ mod tests {
         assert_eq!(
             projects[1],
             ProjectPullStatus {
-                project: "github.com/org/zapify-mono".to_string(),
+                project: "github.com/org/acme-mono".to_string(),
                 pulled: 1,
                 total: 3,
                 behind: 2,
@@ -572,17 +572,17 @@ mod tests {
     fn repo_filter_matches_case_insensitive_substring() {
         let keys = vec![
             "rules/alice/m1/0000000001.ndjson.zst".to_string(),
-            "segments/github.com/org/zapify-mono/alice/m1/0000000001.ndjson.zst".to_string(),
+            "segments/github.com/org/acme-mono/alice/m1/0000000001.ndjson.zst".to_string(),
             "segments/github.com/org/other-repo/alice/m1/0000000001.ndjson.zst".to_string(),
         ];
         let cursors = vec![cursor(
-            "segments:repo:zapify-mono@segments/github.com/org/zapify-mono/alice/m1",
-            "segments/github.com/org/zapify-mono/alice/m1/0000000001.ndjson.zst",
+            "segments:repo:acme-mono@segments/github.com/org/acme-mono/alice/m1",
+            "segments/github.com/org/acme-mono/alice/m1/0000000001.ndjson.zst",
         )];
 
-        let projects = compute_project_pull_status(&keys, &cursors, Some("ZAPIFY"));
+        let projects = compute_project_pull_status(&keys, &cursors, Some("ACME"));
         assert_eq!(projects.len(), 1);
-        assert_eq!(projects[0].project, "github.com/org/zapify-mono");
+        assert_eq!(projects[0].project, "github.com/org/acme-mono");
         assert_eq!(projects[0].pulled, 1);
         assert_eq!(projects[0].total, 1);
         assert_eq!(projects[0].behind, 0);
